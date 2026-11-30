@@ -1,0 +1,14 @@
+# PersistentVolumeClaim = "I need 2 GiB of disk". Longhorn creates a volume with 2 replicas (values.yaml),
+# one on each node. Fields marked (default) are written only to make the choice visible.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: longhorn-test
+  namespace: default             # (default) namespace when none is given
+spec:
+  storageClassName: longhorn     # (default) "longhorn" is the cluster default class; omitted = same result
+  accessModes: [ReadWriteOnce]   # REQUIRED. Mounted read-write by ONE node at a time (a normal disk)
+  volumeMode: Filesystem         # (default) Longhorn formats it (ext4) and mounts it as a folder; Block = raw disk
+  resources:
+    requests:
+      storage: 2Gi

@@ -1,0 +1,47 @@
+# A pod that appends "time + node" to /data/log.txt every 5 s. /data is the Longhorn volume (pvc.yaml).
+# Deployment (not a bare Pod): when the pod or its node dies, Kubernetes makes a new pod somewhere else.
+# Fields marked (default) are written only to make the choice visible.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: longhorn-test
+  namespace: default # (default)
+spec:
+  replicas: 1 # (default) number of PODS (copies of the program), NOT Longhorn data replicas.
+              # Must be 1: the ReadWriteOnce volume can be used on one node only, and one writer only.
+  strategy:
+    type: Recreate # stop the old pod BEFORE starting the new one (default RollingUpdate starts the new one first:
+                   # it would wait for a volume the old pod still holds)
+  selector:
+    matchLabels: { app: longhorn-test }
+  template:
+    metadata:
+      labels: { app: longhorn-test }
+    spec:
+      restartPolicy: Always # (default, and the only value a Deployment allows) restart the container if it exits
+      affinity:
+        nodeAffinity: # PREFER the worker (so we can kill it in the test), but the master is allowed too.
+                      # "required..." instead would make the pod Pending forever when the worker is dead.
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - { key: kubernetes.io/hostname, operator: In, values: [rke2-worker] }
+      tolerations: # default = wait 300 s before moving pods off a dead node; 30 s makes the test shorter
+        - { key: node.kubernetes.io/unreachable, operator: Exists, effect: NoExecute, tolerationSeconds: 30 }
+        - { key: node.kubernetes.io/not-ready, operator: Exists, effect: NoExecute, tolerationSeconds: 30 }
+      containers:
+        - name: writer
+          image: busybox:1.37
+          imagePullPolicy: IfNotPresent # (default for a fixed tag) pull only if the node does not have it yet
+          env:
+            - name: NODE
+              valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
+          # sync = flush to the disk now, so a crash loses at most the last line
+          command: ["sh", "-c", "while true; do echo \"$(date -u +%T) $NODE\" >> /data/log.txt; sync; sleep 5; done"]
+          volumeMounts:
+            - { name: data, mountPath: /data }
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: longhorn-test

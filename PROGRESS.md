@@ -118,7 +118,9 @@ Mục đích học: network, DNS, cert, Dockerfile, compose, DB admin.
   Key SSH `~/.ssh/devops-rke2` trên bastion. Quota vCPU tài khoản = 16 (đang dùng 4 + 4 mới).
 - Các bước: (1) Terraform 2 node · (2) RKE2 server trên master · (3) RKE2 agent trên worker (token) · (4) kubectl từ bastion
   · (5) chuẩn bị node cho Longhorn (open-iscsi, nfs-common, preflight) · (6) Helm cài Longhorn · (7) thử PVC + pod, xem UI.
-- Trạng thái: bước 1 XONG (2 node chạy, đã push). Bước 2 XONG (master Ready). Bước 3 XONG (2 node Ready). Bước 4 XONG (kubectl v1.36.6 trên bastion, ~/.kube/config đổi 127.0.0.1 → IP master). Bước 5 XONG (node-prep.sh trên 2 node, `longhornctl check preflight` ok). Bước 6 (Helm v4.3.2, chart longhorn 1.13.0, `longhorn/values.yaml` replica 2, UI qua port-forward) đã hướng dẫn, ghi trong `task_week2/README.md`.
+- Trạng thái: **XONG cả 7 bước (30/11)**. 1–4: 2 node Ready, kubectl từ bastion. 5: node-prep.sh + preflight ok. 6: Helm v4.3.2, chart longhorn 1.13.0, `values.yaml` (replica 2, `nodeDownPodDeletionPolicy` xoá pod kẹt khi node chết), UI qua port-forward. 7: `longhorn/test/` (PVC 2Gi + Deployment ghi log): xoá pod → dữ liệu còn; `stop-instances --force` worker → pod sang master, volume degraded, dữ liệu còn; bật worker → rebuild → healthy.
+- Bài học: `kubectl get -w` chỉ 1 loại resource → dùng `watch -n 2 '...'`. Volume (cột NODE = nơi đang gắn) ≠ replica (bản sao dữ liệu). Deployment `replicas` = số pod ≠ replica Longhorn. Mặc định pod chờ 300 s mới rời node chết (toleration). Chỉ thử chết worker: master là etcd duy nhất.
+- Tiết kiệm: không dùng thì `aws ec2 stop-instances` 2 node (IP private giữ nguyên, start lại là cluster tự lên).
 
 ## 8. Nhật ký / Kiến thức đã học
 - 2026-11-17: swap (fallocate/chmod 600/mkswap/swapon, fstab). Build ở nơi khác rồi push ECR, EC2 chỉ pull+chạy. Terraform = tạo hạ tầng, Ansible = cấu hình trong máy.

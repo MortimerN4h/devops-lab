@@ -146,7 +146,8 @@ helm upgrade --install longhorn longhorn/longhorn --namespace longhorn-system --
 kubectl -n longhorn-system get pods -o wide -w        # chờ mọi pod Running (3-5 phút)
 ```
 
-[`longhorn/values.yaml`](longhorn/values.yaml): chỉ đổi **số bản sao = 2** (mặc định 3, cluster chỉ có 2 node).
+[`longhorn/values.yaml`](longhorn/values.yaml): **số bản sao = 2** (mặc định 3, cluster chỉ có 2 node) và
+**node chết thì Longhorn xoá hộ pod kẹt** để volume chuyển sang node khác (mục 7).
 
 Kiểm tra:
 ```bash
@@ -155,8 +156,66 @@ kubectl -n longhorn-system get nodes.longhorn.io       # 2 node, READY + SCHEDUL
 helm list -n longhorn-system                           # release longhorn, chart longhorn-1.13.0, deployed
 ```
 
-Giao diện web (không mở ra Internet: chuyển cổng qua bastion):
+Giao diện web Longhorn (không mật khẩu → không mở ra Internet, chuyển cổng qua bastion):
 ```bash
 kubectl -n longhorn-system port-forward svc/longhorn-frontend 18090:80
-# IDE: tab Ports → forward 18090 → mở http://localhost:18090 (tránh 8080 hay trùng trên laptop)
+# IDE: tab Ports → forward 18090 → mở http://localhost:18090
 ```
+
+## 7. Thử Longhorn: PVC, giữ dữ liệu, node chết
+
+Bật lại 2 máy (khi đã stop để tiết kiệm), chờ khoảng 2 phút:
+```bash
+IDS=$(aws ec2 describe-instances --filters "Name=tag:Name,Values=devops-rke2-*" \
+  --query "Reservations[].Instances[].InstanceId" --output text)
+aws ec2 start-instances --instance-ids $IDS
+kubectl get nodes                      # 2 node Ready (IP private không đổi khi stop/start)
+```
+
+Áp dụng setting mới trong `values.yaml` (`nodeDownPodDeletionPolicy`):
+```bash
+cd ~/devops-tma/task_week2/longhorn
+helm upgrade longhorn longhorn/longhorn -n longhorn-system --version 1.13.0 -f values.yaml
+kubectl -n longhorn-system get settings.longhorn.io node-down-pod-deletion-policy   # delete-both-statefulset-and-deployment-pod
+```
+
+**7a. Tạo volume + pod.** [`test/pvc.yaml`](longhorn/test/pvc.yaml) xin 2 GiB, [`test/deployment.yaml`](longhorn/test/deployment.yaml)
+chạy 1 pod ghi `giờ + tên node` vào `/data/log.txt` mỗi 5 giây (ưu tiên chạy trên worker).
+```bash
+kubectl apply -f test/
+kubectl get pvc longhorn-test                          # STATUS Bound, STORAGECLASS longhorn
+kubectl get pod -l app=longhorn-test -o wide           # Running trên rke2-worker
+kubectl -n longhorn-system get volumes.longhorn.io     # attached, healthy, NODE = rke2-worker
+kubectl -n longhorn-system get replicas.longhorn.io -o wide   # 2 bản sao: 1 trên master, 1 trên worker
+kubectl exec deploy/longhorn-test -- tail -3 /data/log.txt
+```
+
+**7b. Xoá pod → dữ liệu còn.** Deployment tạo pod mới, gắn lại đúng volume cũ:
+```bash
+kubectl delete pod -l app=longhorn-test
+kubectl get pod -l app=longhorn-test -o wide -w        # pod mới Running (Ctrl+C)
+kubectl exec deploy/longhorn-test -- head -3 /data/log.txt   # vẫn còn các dòng CŨ
+```
+
+**7c. Node chết.** Tắt "rút điện" worker (`--force` = không shutdown hệ điều hành):
+```bash
+WORKER_ID=$(aws ec2 describe-instances --filters "Name=tag:Name,Values=devops-rke2-worker" \
+  --query "Reservations[0].Instances[0].InstanceId" --output text)
+aws ec2 stop-instances --force --instance-ids $WORKER_ID
+# Terminal khác: theo dõi (kubectl -w chỉ theo dõi được 1 loại resource -> dùng watch, chạy lại mỗi 2 s)
+watch -n 2 'kubectl get nodes; echo; kubectl get pod -l app=longhorn-test -o wide; echo; kubectl -n longhorn-system get volumes.longhorn.io'
+# ~40 s: rke2-worker NotReady · +30 s: pod cũ bị xoá · 1-2 phút: pod mới Running trên rke2-master
+kubectl exec deploy/longhorn-test -- sh -c 'tail -4 /data/log.txt'   # dòng rke2-worker, khoảng trống, rồi rke2-master
+kubectl -n longhorn-system get volumes.longhorn.io      # healthy -> degraded (chỉ còn 1 bản sao, trên master)
+```
+Dữ liệu còn vì bản sao trên master có đủ mọi dòng đến lúc worker chết.
+
+Bật worker lại → Longhorn **chép lại** bản sao lên worker (rebuild) → volume `healthy`. Pod vẫn ở master (Kubernetes không tự dời về):
+```bash
+aws ec2 start-instances --instance-ids $WORKER_ID
+kubectl -n longhorn-system get volumes.longhorn.io -w   # degraded -> healthy (Ctrl+C)
+```
+
+Chỉ thử với **worker**: master là etcd duy nhất, master chết = cả cluster dừng (production: 3 master).
+
+Dọn: `kubectl delete -f test/` (xoá PVC thì Longhorn xoá luôn volume, vì `reclaimPolicy: Delete`).

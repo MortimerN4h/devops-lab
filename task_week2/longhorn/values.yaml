@@ -12,3 +12,7 @@ persistence:
 defaultSettings:
   # Same thing for volumes created by hand in the Longhorn UI (one value per data engine: v1 = iSCSI, v2 = SPDK)
   defaultReplicaCount: '{"v1":"2","v2":"2"}'
+  # When a node dies, Kubernetes cannot confirm its pods stopped -> they stay "Terminating" forever, the volume stays
+  # attached to the dead node, and the replacement pod waits forever. With this, Longhorn force-deletes such pods
+  # (Deployment or StatefulSet) so the volume can move to a healthy node. Default: do-nothing.
+  nodeDownPodDeletionPolicy: delete-both-statefulset-and-deployment-pod
