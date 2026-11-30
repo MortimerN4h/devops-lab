@@ -98,6 +98,8 @@ Mục đích học: network, DNS, cert, Dockerfile, compose, DB admin.
 - Compose `image: ...:${<APP>_TAG:-latest}`, version lưu trong `.env` server; `deploy-history.log`. Action `deploy-to-server`
   có input `app`, `tag` (kiểm tra dạng). Terraform ci: trust OIDC thêm `refs/tags/<app>-v*` (StringLike), `ecr:DescribeImages`,
   lifecycle giữ 30 version `v*` + 10 bản build. Push nhiều tag cùng lúc → job chờ bị huỷ (concurrency) → đẩy lần lượt.
+- Trạng thái (30/11): terraform ci đã apply, commit đã push, **5 app release `v1.0.0` xanh**. Còn: kiểm tra `.env`/`deploy-history.log`
+  trên server, thử rollback (go v1.1.0 → v1.0.0).
 
 **Bài học / sự cố đã gặp** (giữ lại để nhớ):
 - `terraform plan` đòi replace server vì AMI SSM "current" đổi → `lifecycle { ignore_changes = [ami] }`. Đổi `instance_type` = stop/start tại chỗ, giữ đĩa + Elastic IP.

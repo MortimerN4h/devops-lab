@@ -247,6 +247,42 @@ Production thật: gửi log về một chỗ tập trung (CloudWatch Logs, ELK,
 Dữ liệu DB nằm trên ổ của server: dựng lại server = **mất dữ liệu** (chỉ còn dữ liệu seed).
 Ngoại lệ: **.NET** dùng bảng DynamoDB thật trên AWS → dữ liệu còn nguyên, không cần seed lại.
 
+### Destroy rồi dựng lại (chạy trên bastion)
+
+Thứ tự **destroy**: `app` → `ci`, giữ `dns`, `bastion` để cuối cùng.
+- **Không destroy `dns`**: zone mới có NS khác → phải sửa NS ở nhà cung cấp domain, chờ tới 48 giờ.
+- **Bastion phải là máy cuối cùng**: `terraform.tfstate` của các thư mục nằm trên đĩa bastion. Mất bastion thì Terraform không còn
+  biết resource nào để xoá, phải xoá tay trên console.
+
+```bash
+cd ~/devops-tma/task_week1/terraform/app && terraform destroy   # server, EIP, DNS record, bảng DynamoDB (mất dữ liệu)
+cd ../ci && terraform destroy                                   # (tùy chọn) ECR + mọi image, OIDC role
+```
+
+**Dựng lại** (khoảng 30–40 phút):
+```bash
+# 1. ECR + OIDC role. `init` chỉ cần khi chưa có thư mục .terraform (máy mới / clone mới)
+cd ~/devops-tma/task_week1/terraform/ci && terraform init && terraform plan && terraform apply
+#    Role cùng tên → ARN không đổi. Tài khoản AWS khác thì:
+#    gh variable set AWS_ROLE_ARN --body "$(terraform output -raw github_actions_role_arn)"
+
+# 2. Build lại image (ECR rỗng): re-run lần CI xanh gần nhất của mỗi app
+#    = build lại ĐÚNG commit cũ → release tìm thấy :<sha>. Không cần git push.
+for a in node python go java dotnet; do
+  gh run rerun "$(gh run list --workflow $a.yml --status success --limit 1 --json databaseId -q '.[0].databaseId')"
+done
+#    GitHub chỉ cho re-run trong 30 ngày. Quá hạn: sửa nhỏ app → git push → CI build mới → release version mới.
+gh run list --limit 5                 # chờ 5 workflow app xanh
+
+# 3. Server
+cd ../app && terraform init && terraform plan && terraform apply
+```
+4. Vào server: thêm mật khẩu DB vào `.env`, xin cert, bật `NGINX_MODE=https` (bước 2–4 ở trên).
+5. Gắn lại version + deploy: re-run lần chạy `release` của từng tag. **Làm từng app**, chờ xanh mới làm app tiếp (concurrency):
+   ```bash
+   gh run rerun "$(gh run list --workflow release.yml --branch go-v1.0.0 --limit 1 --json databaseId -q '.[0].databaseId')"
+   ```
+
 Bẫy đã gặp: `terraform plan` đòi **tạo lại server** dù chỉ thêm bản ghi DNS. Nguyên nhân: AMI lấy từ tham số SSM "current"
 (luôn là bản Ubuntu mới nhất). Đã sửa bằng `lifecycle { ignore_changes = [ami] }`.
 
