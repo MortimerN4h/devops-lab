@@ -1,8 +1,19 @@
-# Composite action = a few steps packaged under one name, reused by every app workflow:
+# Composite action = a few steps packaged under one name, reused by release.yml and deploy.yml:
 #   - uses: ./.github/actions/deploy-to-server
+#     with: { app: go, tag: v1.2.0 }      # switch one app to a version (omit "with" = only apply config)
 # The caller must check out the repo (to find this file) and log in to AWS first.
 name: Deploy to the app server
 description: git pull + deploy.sh on the devops-app EC2, through SSM Run Command
+
+inputs:
+  app:
+    description: App to switch to a new version (node, python, go, java, dotnet). Empty = only apply config
+    required: false
+    default: ""
+  tag:
+    description: Version for that app, e.g. v1.2.0
+    required: false
+    default: ""
 
 outputs:
   instance-id:
@@ -30,15 +41,25 @@ runs:
       shell: bash
       env:
         INSTANCE_ID: ${{ steps.find.outputs.id }}
+        APP: ${{ inputs.app }} # through env, never pasted into the script: a value cannot become code here
+        TAG: ${{ inputs.tag }}
       run: |
+        # app + tag end up in a command that runs as ROOT on the server -> accept only known shapes
+        ARGS=""
+        if [ -n "$APP" ]; then
+          case "$APP" in node|python|go|java|dotnet) ;; *) echo "::error::unknown app '$APP'"; exit 1 ;; esac
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::version must look like v1.2.3, got '$TAG'"; exit 1; }
+          ARGS=" $APP $TAG"
+        fi
+
         # The script that runs ON THE SERVER, as root. git pull first, so deploy.sh is the new version.
         SCRIPT=$(cat <<'EOS'
         set -eu
         export HOME=/root
         sudo -u ubuntu -H git -C /opt/devops-lab pull --ff-only
-        bash /opt/devops-lab/task_week1/deploy/deploy.sh
         EOS
         )
+        SCRIPT="$SCRIPT"$'\n'"bash /opt/devops-lab/task_week1/deploy/deploy.sh$ARGS"
         # jq turns the lines into the JSON SSM expects: {"commands": ["line1", "line2", ...]}
         PARAMS=$(printf '%s\n' "$SCRIPT" | sed 's/^ *//' | jq -Rn '{commands: [inputs]}')
 

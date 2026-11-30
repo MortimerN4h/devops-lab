@@ -19,7 +19,7 @@ variable "repositories" {
 }
 
 variable "keep_images" {
-  description = "How many images to keep per repository (older ones are deleted automatically)"
+  description = "How many commit builds (images without a v1.2.3 tag) to keep per repository"
   type        = number
   default     = 10
 }
@@ -51,4 +51,16 @@ variable "github_branch" {
   description = "Only workflows running on this branch may assume the role"
   type        = string
   default     = "main"
+}
+
+variable "keep_releases" {
+  description = "How many released versions (tags v1.2.3) to keep per repository = how far back a rollback can go"
+  type        = number
+  default     = 30
+}
+
+variable "release_apps" {
+  description = "Apps that may be released with a git tag <app>-v<x.y.z> (see .github/workflows/release.yml)"
+  type        = list(string)
+  default     = ["node", "python", "go", "java", "dotnet"]
 }

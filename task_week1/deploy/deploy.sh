@@ -1,12 +1,34 @@
 #!/usr/bin/env bash
 # Brings the app server up to date. Runs ON THE SERVER as root: GitHub Actions calls it through
 # SSM after `git pull` (see .github/actions/deploy-to-server), or run it by hand:
-#   sudo bash /opt/devops-lab/task_week1/deploy/deploy.sh
-# The same script for every app: it always updates EVERYTHING, so running it twice is harmless.
+#   sudo bash deploy.sh              apply config changes; every app KEEPS the version it runs
+#   sudo bash deploy.sh go v1.2.0    switch app "go" to version v1.2.0 (a release, or a rollback to an old one)
+# Running it twice is harmless. Which version runs where: grep _TAG .env   History: deploy-history.log
 set -euo pipefail
 cd "$(dirname "$0")" # the deploy/ folder, wherever the repo is
 
-# 1) Pull the newest image of every app service (names ending in -frontend / -backend).
+# 0) Optional: change ONE app's version
+APP=${1:-} TAG=${2:-}
+if [ -n "$APP" ]; then
+  case "$APP" in node|python|go|java|dotnet) ;; *) echo "unknown app: $APP" >&2; exit 1 ;; esac
+  # v1.2.3 = a release; a full commit sha is accepted for emergencies (any image CI built)
+  if ! [[ "$TAG" =~ ^(v[0-9]+\.[0-9]+\.[0-9]+|[0-9a-f]{40})$ ]]; then
+    echo "version must look like v1.2.3, got: '$TAG'" >&2; exit 1
+  fi
+  VAR="$(echo "$APP" | tr '[:lower:]' '[:upper:]')_TAG" # go -> GO_TAG
+  OLD=$(grep -E "^$VAR=" .env | cut -d= -f2- || true)
+  # Pull FIRST, with the new version (a variable set for one command beats the one in .env).
+  # A version that does not exist in ECR stops the script HERE: nothing changed, the app keeps running.
+  env "$VAR=$TAG" docker compose pull "$APP-frontend" "$APP-backend"
+  # Remember it in .env: docker compose reads .env by itself, so even a manual "docker compose up -d"
+  # keeps this version instead of jumping back to "latest".
+  if grep -qE "^$VAR=" .env; then sed -i "s/^$VAR=.*/$VAR=$TAG/" .env; else echo "$VAR=$TAG" >> .env; fi
+  echo "$(date -u +%FT%TZ) $APP ${OLD:-latest} -> $TAG" >> deploy-history.log
+  echo "$APP: ${OLD:-latest} -> $TAG"
+fi
+
+# 1) Pull the image of every app service (names ending in -frontend / -backend) at the version in .env.
+#    Pinned versions never change, so this only downloads something for apps still on "latest".
 #    Databases and edge use public images with fixed tags, so they are not pulled again.
 APP_SERVICES=$(docker compose config --services | grep -E -- '-(frontend|backend)$')
 docker compose pull $APP_SERVICES # no quotes: one argument per service name
@@ -33,3 +55,4 @@ fi
 # 4) Delete images no container uses any more (old versions), so the 20 GB disk does not fill up.
 docker image prune -f
 docker compose ps
+echo "Versions:"; grep -E '^[A-Z]+_TAG=' .env || echo "  (none pinned: every app runs latest)"

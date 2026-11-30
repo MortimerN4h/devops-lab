@@ -39,7 +39,8 @@ python.<domain> ─┴─► cùng IP ─┼─► HTTPS + chọn app theo serve
 | `nginx/https/default.conf.template` | Cấu hình edge **sau khi có cert**: 80 chuyển sang 443, mỗi app một block 443. **Một file chung cho mọi app** |
 | `deploy.sh` | Script chạy trên server mỗi lần deploy (mục 5) |
 | `logs.sh` | Đọc access log của edge: đếm theo status/app/IP, IP nào gọi gì, log thô (mục 9) |
-| `.env` *(chỉ có trên server, không commit)* | `REGISTRY`, `DOMAIN`, `NGINX_MODE`, các mật khẩu DB (`*_DB_PASSWORD`) |
+| `.env` *(chỉ có trên server, không commit)* | `REGISTRY`, `DOMAIN`, `NGINX_MODE`, các mật khẩu DB (`*_DB_PASSWORD`), version đang chạy (`*_TAG`) |
+| `deploy-history.log` *(chỉ có trên server, không commit)* | Mỗi lần đổi version: thời gian, app, version cũ → mới |
 | `.nginx-hash` *(chỉ có trên server, không commit)* | Mã băm cấu hình nginx lần deploy trước, để biết khi nào phải restart edge |
 
 Ngoài thư mục này, deploy còn dùng: `../apps/*/db/` (file seed/tạo bảng, mount vào DB),
@@ -99,7 +100,12 @@ edge:
 ## 6. `deploy.sh` – chạy trên server mỗi lần deploy
 
 ```
-1. docker compose pull <mọi service *-frontend, *-backend>   image mới nhất từ ECR (DB và edge dùng tag cố định, không pull)
+deploy.sh                 áp cấu hình mới (compose, nginx); MỌI app giữ nguyên version đang chạy
+deploy.sh go v1.2.0       đổi app go sang version v1.2.0 (phát hành, hoặc rollback về bản cũ)
+
+0. (nếu có app + version) kiểm tra dạng → pull <app>-frontend/backend:v1.2.0 TRƯỚC (version sai = dừng, không đổi gì)
+                          → ghi GO_TAG=v1.2.0 vào .env → thêm 1 dòng vào deploy-history.log
+1. docker compose pull <mọi service *-frontend, *-backend>   theo version trong .env (DB và edge dùng tag cố định)
 2. docker compose up -d --remove-orphans                       tạo container còn thiếu, tạo lại container có image/cấu hình đổi,
                                                                xóa container của service đã bị bỏ khỏi compose
 3. nếu nội dung nginx/ khác lần trước (so mã băm .nginx-hash):
@@ -108,34 +114,54 @@ edge:
 4. docker image prune -f                                       xóa image cũ không còn dùng (ổ 20 GB)
 ```
 
+**Version ở đâu:** compose có `image: .../go-backend:${GO_TAG:-latest}`, giá trị `GO_TAG` nằm trong `.env` trên server.
+Ghi vào `.env` (không phải file riêng) vì compose **tự đọc `.env`**: gõ tay `docker compose up -d` vẫn giữ đúng version.
+App chưa có `*_TAG` thì chạy `latest` = **bản phát hành mới nhất**.
+
 Vì sao bước 3 cần thiết: compose chỉ so **các dòng trong `docker-compose.yml`**. Sửa **nội dung** file template
 thì dòng `volumes:` của edge không đổi, nên `up -d` để yên edge, và edge vẫn chạy cấu hình cũ.
 Nếu `nginx -t` báo lỗi, script dừng (`set -e`), edge đang chạy **giữ cấu hình cũ**: không app nào bị sập vì một lỗi gõ.
 
-Script **luôn cập nhật mọi thứ**, không phân biệt app nào vừa đổi, nên chạy hai lần liên tiếp cũng vô hại.
+Chạy hai lần liên tiếp cũng vô hại.
 
-## 7. CI/CD – workflow nào chạy khi nào
+## 7. CI/CD – version (semver), phát hành và rollback
 
-| Bạn sửa | Workflow | Các job |
+**CI và CD tách nhau:** push lên `main` chỉ **kiểm tra + build**; production chỉ đổi khi **phát hành một version**.
+
+| Việc | Cách | Workflow |
 |---|---|---|
-| `apps/nodejs/**` | `node.yml` | test → push image ECR → deploy → smoke test `vars.NODE_URL` |
-| `apps/python/**` | `python.yml` | test → push image ECR → deploy → smoke test `vars.PYTHON_URL` |
-| `tests/**`, `API.md` | cả hai | (đổi hợp đồng API thì test lại mọi app) |
-| `deploy/**` | `deploy.yml` | chỉ deploy (image không đổi, không cần build) |
+| Sửa code `apps/go/**` (hoặc `tests/**`, `API.md`) | push lên `main` | `go.yml`: test → build image **`:<commit sha>`** lên ECR. **Không deploy** |
+| **Phát hành** go v1.2.0 | `git tag go-v1.2.0 && git push origin go-v1.2.0` | `release.yml`: gắn thêm tag **`v1.2.0`** + `latest` cho image **đã test** (không build lại) → `deploy.sh go v1.2.0` → smoke test |
+| **Rollback** go về v1.1.0 | Actions → **release** → Run workflow → app `go`, version `v1.1.0` | `release.yml`: kiểm tra version có trên ECR → `deploy.sh go v1.1.0` → smoke test |
+| Sửa `deploy/**` (compose, nginx, script) | push lên `main` | `deploy.yml` (`deploy-config`): `deploy.sh` không tham số, version giữ nguyên |
 
-Mọi job deploy dùng chung [composite action `deploy-to-server`](../../.github/actions/deploy-to-server/action.yml):
-1. Tìm EC2 có tag `Name=devops-app` đang chạy (không có thì bỏ qua, báo `notice`).
-2. Gửi lệnh qua **SSM Run Command** (agent trên server tự hỏi AWS có lệnh không; không SSH, không mở cổng 22, không lưu key):
-   `git pull --ff-only` (user `ubuntu`) rồi `bash deploy.sh` (root).
-3. Chờ lệnh xong, in log của server vào log GitHub Actions; lệnh lỗi thì job đỏ.
+**Semver** `vMAJOR.MINOR.PATCH`: MAJOR = thay đổi phá tương thích, MINOR = thêm tính năng, PATCH = sửa lỗi.
+Mỗi app version riêng (`go-v1.2.0`, `java-v1.0.0`) vì 5 app chung một repo.
 
-**`concurrency: group: deploy-app-server`** giống nhau ở mọi workflow: mỗi lúc chỉ một deploy chạm vào server.
-GitHub chỉ giữ **một** job chờ mỗi nhóm; job chờ cũ hơn bị **huỷ (xám)**. Như vậy là vô hại, vì job deploy chỉ vào hàng chờ
-**sau khi** image đã lên ECR, và job chạy sau luôn pull mọi image. **Chỉ cần job deploy cuối cùng xanh.**
-Chạy lại deploy bằng tay: tab Actions → `deploy-config` → **Run workflow**.
+Image được phát hành = image CI build cho **commit cuối cùng có đổi file của app đó** (cùng `paths` với `go.yml`),
+nên gắn tag lên một commit chỉ sửa tài liệu vẫn tìm được. Một version **không bao giờ bị chuyển** sang code khác:
+`release.yml` từ chối nếu `v1.2.0` đã tồn tại cho image khác → phải tăng số version.
+
+Xem version đang chạy / lịch sử / version có thể rollback:
+```bash
+grep _TAG .env; cat deploy-history.log                               # trên server
+aws ecr describe-images --repository-name devops-lab/go-backend   --query "imageDetails[].imageTags[?starts_with(@, 'v')][]" --output text   # trên bastion
+```
+ECR giữ **30 version** gần nhất (rollback được xa đến vậy) và 10 bản build theo commit (lifecycle trong [`../terraform/ci`](../terraform/ci)).
+
+Mọi deploy dùng chung [composite action `deploy-to-server`](../../.github/actions/deploy-to-server/action.yml) (input `app`, `tag` tùy chọn):
+1. Kiểm tra dạng `app` / `tag` (sẽ nằm trong lệnh chạy bằng root trên server).
+2. Tìm EC2 có tag `Name=devops-app` đang chạy (không có thì bỏ qua, báo `notice`).
+3. Gửi lệnh qua **SSM Run Command** (không SSH, không mở cổng 22, không lưu key): `git pull --ff-only` rồi `bash deploy.sh [app tag]`.
+4. Chờ lệnh xong, in log của server vào log GitHub Actions; lệnh lỗi thì job đỏ.
+
+**`concurrency: group: deploy-app-server`** chung cho `release.yml` và `deploy.yml`: mỗi lúc chỉ một deploy chạm vào server.
+GitHub chỉ giữ **một** job chờ mỗi nhóm; job chờ cũ hơn bị **huỷ**. Với release, job bị huỷ = version đó **chưa** lên server
+→ **đẩy tag lần lượt** (đợi xong mới đẩy tag tiếp), hoặc bấm **Re-run** job bị huỷ.
 
 Quyền của GitHub Actions trên AWS (OIDC, không có access key): xem [`../terraform/ci`](../terraform/ci).
-Role chỉ được push vào repo ECR của dự án, và chỉ được gửi lệnh SSM tới instance có tag `Name=devops-app`.
+Role chỉ nhận được từ nhánh `main` và tag `<app>-v*` của repo này; chỉ push/đọc repo ECR của dự án,
+và chỉ gửi lệnh SSM tới instance có tag `Name=devops-app`.
 
 ## 8. Checklist thêm một app mới (ví dụ `go`)
 
@@ -146,8 +172,9 @@ và **mọi app sập**. (`deploy.sh` sẽ chặn lại ở bước `nginx -t`, 
    Frontend gọi backend qua `http://backend:<cổng>` như hai app kia.
 2. **ECR**: thêm `go-frontend`, `go-backend` vào `repositories` trong [`../terraform/ci/variables.tf`](../terraform/ci/variables.tf) → `terraform apply`.
    Quyền push tự cập nhật (policy lặp qua mọi repo).
-3. **Workflow**: copy `python.yml` → `go.yml`, đổi `APP_DIR`, `IMAGE_PREFIX`, `BASE_URL`, `scope=` cache, tên biến smoke test.
-   Tạo repo variable `GO_URL` = `https://go.<domain>`. Push → test + push image xanh (job deploy chưa có gì để làm với Go, vẫn xanh).
+3. **Workflow**: copy `python.yml` → `go.yml`, đổi `APP_DIR`, `IMAGE_PREFIX`, `BASE_URL`, `scope=` cache.
+   Thêm `go` vào: danh sách app trong `release.yml` (tags, options, `case`), action `deploy-to-server`, `deploy.sh`,
+   `release_apps` trong `../terraform/ci/variables.tf` (→ `terraform apply`). Tạo repo variable `GO_URL` = `https://go.<domain>`.
 4. **DNS**: thêm `aws_route53_record "go"` trong [`../terraform/app/main.tf`](../terraform/app/main.tf) → `terraform plan`
    phải là `1 to add, 0 to destroy` → apply → `dig +short go.<domain>` ra đúng IP.
 5. **Cert** (trên server, edge hiện tại đủ dùng vì block cổng 80 phục vụ xác minh cho mọi tên miền):
@@ -160,7 +187,9 @@ và **mọi app sập**. (`deploy.sh` sẽ chặn lại ở bước `nginx -t`, 
    - Mật khẩu DB (nếu có) → thêm vào `.env` trên server **trước khi push**: `echo "GO_DB_PASSWORD=$(openssl rand -hex 16)" >> .env`.
    - `docker-compose.yml`: thêm `go-frontend`, `go-backend` (alias `backend`), DB; network `go`; volume; edge thêm `go` vào `networks` và `depends_on`.
    - Thêm block `go.${DOMAIN}` vào **cả** `nginx/https/` và `nginx/http/` (copy block python, đổi 3 chỗ: `server_name`, thư mục cert, `proxy_pass`).
-   - Push → `deploy-config` chạy → kiểm tra `curl -s https://go.<domain>/api/health`.
+   - Compose: `image: ${REGISTRY}/devops-lab/go-backend:${GO_TAG:-latest}`.
+   - Push → `deploy-config` chạy. Rồi phát hành bản đầu: `git tag go-v1.0.0 && git push origin go-v1.0.0`
+     → kiểm tra `curl -s https://go.<domain>/api/health`.
 
 Tên service **phải** kết thúc bằng `-frontend` / `-backend` thì `deploy.sh` mới tự pull image của nó.
 
@@ -225,7 +254,7 @@ Bẫy đã gặp: `terraform plan` đòi **tạo lại server** dù chỉ thêm 
 
 - **Backup DB** (dump định kỳ lên S3) – hiện mất server là mất dữ liệu.
 - **`user_data` ghi đủ mật khẩu** (hoặc lấy từ SSM Parameter Store / Secrets Manager thay vì `.env`).
-- **Deploy theo tag commit** thay vì `latest`, để rollback được bằng cách deploy lại tag cũ.
+- ~~Deploy theo tag commit thay vì `latest`~~ → **đã làm**: version semver + rollback (mục 7).
 - **`mem_limit`** cho từng container: nhiều app trên một máy nhỏ, một app ngốn RAM có thể làm sập các app khác.
 - **Repo chỉ cần `deploy/`** trên server (`git sparse-checkout`) thay vì clone cả repo.
 - **Giám sát**: uptime check bên ngoài, log tập trung (CloudWatch), cảnh báo khi cert sắp hết hạn.

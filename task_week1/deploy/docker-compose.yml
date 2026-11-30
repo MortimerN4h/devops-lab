@@ -8,6 +8,8 @@
 #   GO_DB_PASSWORD     = Postgres password of the Go app (same way)
 #   JAVA_DB_PASSWORD, JAVA_DB_ROOT_PASSWORD = MySQL passwords of the Java app (app user, admin user)
 # The .NET app needs NO password: it reaches DynamoDB with the server's IAM role (terraform/app).
+#   NODE_TAG, PYTHON_TAG, GO_TAG, JAVA_TAG, DOTNET_TAG = version each app runs (e.g. v1.2.0).
+#     Written by deploy.sh <app> <version>; missing = "latest" (= the newest release).
 name: devops-lab
 
 services:
@@ -41,7 +43,7 @@ services:
 
   # ---------------- Node app (React + Express + MongoDB) ----------------
   node-frontend:
-    image: ${REGISTRY}/devops-lab/node-frontend:latest
+    image: ${REGISTRY}/devops-lab/node-frontend:${NODE_TAG:-latest}
     restart: unless-stopped
     depends_on:
       - node-backend
@@ -49,7 +51,7 @@ services:
       - node
 
   node-backend:
-    image: ${REGISTRY}/devops-lab/node-backend:latest
+    image: ${REGISTRY}/devops-lab/node-backend:${NODE_TAG:-latest}
     restart: unless-stopped
     environment:
       MONGO_URL: mongodb://node-mongo:27017
@@ -77,7 +79,7 @@ services:
 
   # ---------------- Python app (Angular + FastAPI + PostgreSQL) ----------------
   python-frontend:
-    image: ${REGISTRY}/devops-lab/python-frontend:latest
+    image: ${REGISTRY}/devops-lab/python-frontend:${PYTHON_TAG:-latest}
     restart: unless-stopped
     depends_on:
       - python-backend
@@ -85,7 +87,7 @@ services:
       - python
 
   python-backend:
-    image: ${REGISTRY}/devops-lab/python-backend:latest
+    image: ${REGISTRY}/devops-lab/python-backend:${PYTHON_TAG:-latest}
     restart: unless-stopped
     environment:
       DATABASE_URL: postgresql://notes:${PYTHON_DB_PASSWORD}@python-postgres:5432/notesdb
@@ -118,7 +120,7 @@ services:
 
   # ---------------- Go app (React + Gin + PostgreSQL, Redis as cache) ----------------
   go-frontend:
-    image: ${REGISTRY}/devops-lab/go-frontend:latest
+    image: ${REGISTRY}/devops-lab/go-frontend:${GO_TAG:-latest}
     restart: unless-stopped
     depends_on:
       - go-backend
@@ -126,7 +128,7 @@ services:
       - go
 
   go-backend:
-    image: ${REGISTRY}/devops-lab/go-backend:latest
+    image: ${REGISTRY}/devops-lab/go-backend:${GO_TAG:-latest}
     restart: unless-stopped
     environment:
       DATABASE_URL: postgres://notes:${GO_DB_PASSWORD}@go-postgres:5432/notesdb
@@ -170,7 +172,7 @@ services:
 
   # ---------------- Java app (Angular + Spring Boot + MySQL) ----------------
   java-frontend:
-    image: ${REGISTRY}/devops-lab/java-frontend:latest
+    image: ${REGISTRY}/devops-lab/java-frontend:${JAVA_TAG:-latest}
     restart: unless-stopped
     depends_on:
       - java-backend
@@ -178,7 +180,7 @@ services:
       - java
 
   java-backend:
-    image: ${REGISTRY}/devops-lab/java-backend:latest
+    image: ${REGISTRY}/devops-lab/java-backend:${JAVA_TAG:-latest}
     restart: unless-stopped
     environment: # override application.properties inside the jar
       SPRING_DATASOURCE_URL: jdbc:mysql://java-mysql:3306/notesdb?connectionTimeZone=UTC
@@ -217,7 +219,7 @@ services:
   # ---------------- .NET app (React + ASP.NET Core + DynamoDB on AWS) ----------------
   # No database container: the table is the REAL DynamoDB table created by terraform/app.
   dotnet-frontend:
-    image: ${REGISTRY}/devops-lab/dotnet-frontend:latest
+    image: ${REGISTRY}/devops-lab/dotnet-frontend:${DOTNET_TAG:-latest}
     restart: unless-stopped
     depends_on:
       - dotnet-backend
@@ -225,7 +227,7 @@ services:
       - dotnet
 
   dotnet-backend:
-    image: ${REGISTRY}/devops-lab/dotnet-backend:latest
+    image: ${REGISTRY}/devops-lab/dotnet-backend:${DOTNET_TAG:-latest}
     restart: unless-stopped
     environment:
       # No DYNAMODB_ENDPOINT (unlike apps/dotnet/docker-compose.yml) -> the SDK calls real AWS.

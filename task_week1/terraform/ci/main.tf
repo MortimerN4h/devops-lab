@@ -28,7 +28,7 @@ resource "aws_ecr_repository" "app" {
   for_each = toset(var.repositories) # creates one resource per name in the list
 
   name                 = "${var.project}/${each.key}"
-  image_tag_mutability = "MUTABLE" # "latest" is moved to the newest image on every push
+  image_tag_mutability = "MUTABLE" # "latest" is moved to the newest RELEASE; versions are never moved (release.yml checks)
   force_delete         = true      # allow `terraform destroy` even when images exist (learning account)
 
   image_scanning_configuration {
@@ -36,22 +36,37 @@ resource "aws_ecr_repository" "app" {
   }
 }
 
-# Keep only the newest images so storage (= cost) stays small.
+# Delete old images so storage (= cost) stays small, but keep RELEASES (tag v1.2.3) much longer:
+# they are what a rollback goes back to. Rule 1 matches every image with a "v..." tag, and an image
+# matched by a rule is never expired by a later rule, so rule 2 only cleans the commit-only (sha) builds.
 resource "aws_ecr_lifecycle_policy" "app" {
   for_each   = aws_ecr_repository.app
   repository = each.value.name
 
   policy = jsonencode({
-    rules = [{
-      rulePriority = 1
-      description  = "Keep only the last ${var.keep_images} images"
-      selection = {
-        tagStatus   = "any"
-        countType   = "imageCountMoreThan"
-        countNumber = var.keep_images
-      }
-      action = { type = "expire" }
-    }]
+    rules = [
+      {
+        rulePriority = 1
+        description  = "Keep the last ${var.keep_releases} releases (tags v1.2.3)"
+        selection = {
+          tagStatus     = "tagged"
+          tagPrefixList = ["v"]
+          countType     = "imageCountMoreThan"
+          countNumber   = var.keep_releases
+        }
+        action = { type = "expire" }
+      },
+      {
+        rulePriority = 2 # "any" must be the LAST rule
+        description  = "Keep the last ${var.keep_images} other images (commit builds)"
+        selection = {
+          tagStatus   = "any"
+          countType   = "imageCountMoreThan"
+          countNumber = var.keep_images
+        }
+        action = { type = "expire" }
+      },
+    ]
   })
 }
 
@@ -83,16 +98,22 @@ resource "aws_iam_role" "github_actions" {
       Principal = { Federated = aws_iam_openid_connect_provider.github.arn }
       Action    = "sts:AssumeRoleWithWebIdentity"
       Condition = {
-        # sub = "repo:<owner>/<repo>:ref:refs/heads/<branch>" -> only OUR repo, only branch main.
+        # sub = "repo:<owner>/<repo>:ref:<git ref>" -> only OUR repo, and only:
+        #   refs/heads/main          pushes to main (CI) and "Run workflow" buttons
+        #   refs/tags/<app>-v<x.y.z> release tags (release.yml), e.g. go-v1.2.0
         # Without this condition ANY GitHub repo in the world could assume the role!
         # GitHub sends one of two formats (newer repos include numeric IDs), so accept both.
-        # A list inside a condition means OR: the token's sub must equal ONE of these values.
+        # A list inside a condition means OR. StringLike = like StringEquals, but * matches anything.
         StringEquals = {
           "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
-          "token.actions.githubusercontent.com:sub" = [
-            "repo:${var.github_repo}:ref:refs/heads/${var.github_branch}",
-            "repo:${var.github_repo_with_ids}:ref:refs/heads/${var.github_branch}",
-          ]
+        }
+        StringLike = {
+          "token.actions.githubusercontent.com:sub" = flatten([
+            for repo in [var.github_repo, var.github_repo_with_ids] : concat(
+              ["repo:${repo}:ref:refs/heads/${var.github_branch}"],
+              [for app in var.release_apps : "repo:${repo}:ref:refs/tags/${app}-v*"],
+            )
+          ])
         }
       }
     }]
@@ -124,6 +145,7 @@ resource "aws_iam_role_policy" "ecr_push" {
           "ecr:PutImage",
           "ecr:BatchGetImage",
           "ecr:GetDownloadUrlForLayer",
+          "ecr:DescribeImages", # release.yml: does the image / version exist? (also lists versions)
         ]
         Resource = [for r in aws_ecr_repository.app : r.arn]
       },

@@ -88,8 +88,16 @@ Mục đích học: network, DNS, cert, Dockerfile, compose, DB admin.
 
 **Còn tồn** (không gấp):
 - `user_data` chưa ghi `*_DB_PASSWORD` → dựng lại server phải thêm tay vào `.env` (hoặc chuyển sang SSM Parameter Store).
-- `package-lock.json` + `npm ci` cho các frontend/Node backend; `mem_limit` cho container; deploy theo tag commit thay vì `latest`; backup DB; `git sparse-checkout` trên server.
+- `package-lock.json` + `npm ci` cho các frontend/Node backend; `mem_limit` cho container; backup DB; `git sparse-checkout` trên server.
 - Chi phí: EC2 m7i-flex.large + Elastic IP + zone $0.5/tháng + DynamoDB (~0). Destroy `terraform/app` khi không dùng (mất data Mongo/PG/MySQL + cert; Let's Encrypt giới hạn 5 cert trùng tên/tuần); KHÔNG destroy `terraform/dns`.
+
+**Version + rollback (feedback tuần 1, làm 2026-11-30, user chọn semver + chỉ deploy khi tag):**
+- Push `main` = CI (test + build image `:<sha>`), KHÔNG deploy. Phát hành = git tag `<app>-v<x.y.z>` → `release.yml`
+  gắn tag `vX.Y.Z` + `latest` cho image của commit cuối đổi app đó (không build lại) → `deploy.sh <app> <ver>` → smoke test.
+  Rollback = Actions → release → Run workflow (app + version có sẵn). Trên server: `sudo bash deploy.sh go v1.1.0`.
+- Compose `image: ...:${<APP>_TAG:-latest}`, version lưu trong `.env` server; `deploy-history.log`. Action `deploy-to-server`
+  có input `app`, `tag` (kiểm tra dạng). Terraform ci: trust OIDC thêm `refs/tags/<app>-v*` (StringLike), `ecr:DescribeImages`,
+  lifecycle giữ 30 version `v*` + 10 bản build. Push nhiều tag cùng lúc → job chờ bị huỷ (concurrency) → đẩy lần lượt.
 
 **Bài học / sự cố đã gặp** (giữ lại để nhớ):
 - `terraform plan` đòi replace server vì AMI SSM "current" đổi → `lifecycle { ignore_changes = [ami] }`. Đổi `instance_type` = stop/start tại chỗ, giữ đĩa + Elastic IP.

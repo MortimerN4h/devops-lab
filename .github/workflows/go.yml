@@ -1,4 +1,5 @@
-# CI/CD for the Go app: test -> build + push images to ECR -> deploy to the app server (via AWS SSM).
+# CI for the Go app: test -> build + push images to ECR, tagged with the commit sha.
+# It does NOT deploy: production changes only with a release (git tag go-v1.2.3, see release.yml).
 name: go-app
 
 on:
@@ -48,7 +49,7 @@ jobs:
         working-directory: ${{ env.APP_DIR }}
         run: docker compose logs
 
-  # ---------- CD: build + push images (only if tests passed) ----------
+  # ---------- Build + push images (only if tests passed). "latest" is moved by release.yml ----------
   push:
     needs: test
     runs-on: ubuntu-latest
@@ -77,31 +78,5 @@ jobs:
           push: true
           tags: |
             ${{ steps.ecr.outputs.registry }}/${{ env.IMAGE_PREFIX }}-${{ matrix.component }}:${{ github.sha }}
-            ${{ steps.ecr.outputs.registry }}/${{ env.IMAGE_PREFIX }}-${{ matrix.component }}:latest
           cache-from: type=gha,scope=go-${{ matrix.component }}
           cache-to: type=gha,mode=max,scope=go-${{ matrix.component }}
-
-  # ---------- CD: deploy to the app server (only if both images were pushed) ----------
-  deploy:
-    needs: push
-    runs-on: ubuntu-latest
-    # The SAME group in every workflow: only one deploy touches the server at a time.
-    concurrency:
-      group: deploy-app-server
-      cancel-in-progress: false
-    steps:
-      - uses: actions/checkout@v5 # needed to find the local action below
-
-      - name: Log in to AWS with OIDC (no stored keys)
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-
-      - name: Deploy (git pull + deploy.sh via SSM)
-        id: deploy
-        uses: ./.github/actions/deploy-to-server
-
-      - name: Smoke test the public URL
-        if: steps.deploy.outputs.instance-id != '' && vars.GO_URL != ''
-        run: curl -fsS --retry 10 --retry-delay 3 --retry-all-errors "${{ vars.GO_URL }}/api/health"
