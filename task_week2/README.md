@@ -35,7 +35,7 @@ sudo journalctl -u rke2-server -f                                               
 | `/etc/rancher/rke2/rke2.yaml` | **kubeconfig** = quyền admin cluster (địa chỉ API + chứng chỉ) |
 | `/var/lib/rancher/rke2/bin/` | `kubectl`, `crictl`, `ctr` đi kèm RKE2 (chưa có trong PATH) |
 | `/var/lib/rancher/rke2/server/node-token` | Mật khẩu để node khác join |
-| `/var/lib/rancher/rke2/server/manifests/` | Add-on RKE2 tự cài: Canal (mạng pod), CoreDNS, ingress-nginx, metrics-server |
+| `/var/lib/rancher/rke2/server/manifests/` | Add-on RKE2 tự cài: Canal (mạng pod), CoreDNS, Traefik (ingress), metrics-server |
 
 ```bash
 echo 'export PATH=$PATH:/var/lib/rancher/rke2/bin' >> ~/.bashrc && source ~/.bashrc

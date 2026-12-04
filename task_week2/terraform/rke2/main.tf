@@ -22,7 +22,7 @@ data "aws_ssm_parameter" "ubuntu" {
 }
 
 data "aws_security_group" "bastion" {
-  name = "devops-bastion-sg" # created by task_week1/terraform/bastion
+  name = "devops-bastion-sg" # created by terraform/bastion in the multi-stack-notes-platform repo
 }
 
 resource "aws_key_pair" "rke2" {
@@ -102,6 +102,6 @@ resource "aws_instance" "node" {
   }
 
   lifecycle {
-    ignore_changes = [ami] # same reason as task_week1/terraform/app: a newer Ubuntu image must not rebuild the node
+    ignore_changes = [ami] # same reason as the app server: a newer Ubuntu image must not rebuild the node
   }
 }

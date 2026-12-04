@@ -1,5 +1,9 @@
 # DevOps Lab – Progress & Context (AGENT: ĐỌC FILE NÀY ĐẦU TIÊN)
 
+> **Tuần 1 đã tách sang repo riêng (04/12/2026): `MortimerN4h/multi-stack-notes-platform`, clone ở `~/multi-stack-notes-platform`.**
+> Ở đó: app, `deploy/`, `terraform/` (bastion, ci, dns, app + **state**), `.github/`. Server clone ở `/opt/multi-stack-notes-platform`.
+> Đường dẫn `task_week1/...` ở các mục dưới = thư mục gốc của repo mới. Repo này (`devops-lab`) giữ tuần 2 trở đi + file ghi chú.
+
 > Cập nhật file này sau MỖI bước hoàn thành. Session mới: đọc file này, rồi tiếp tục từ mục 7 "Trạng thái hiện tại".
 
 ## 1. Bối cảnh & cách làm việc
@@ -89,7 +93,7 @@ Mục đích học: network, DNS, cert, Dockerfile, compose, DB admin.
 **Còn tồn** (không gấp):
 - `user_data` chưa ghi `*_DB_PASSWORD` → dựng lại server phải thêm tay vào `.env` (hoặc chuyển sang SSM Parameter Store).
 - `package-lock.json` + `npm ci` cho các frontend/Node backend; `mem_limit` cho container; backup DB; `git sparse-checkout` trên server.
-- Chi phí: EC2 m7i-flex.large + Elastic IP + zone $0.5/tháng + DynamoDB (~0). Destroy `terraform/app` khi không dùng (mất data Mongo/PG/MySQL + cert; Let's Encrypt giới hạn 5 cert trùng tên/tuần); KHÔNG destroy `terraform/dns`.
+- Chi phí: EC2 m7i-flex.large + IP public + zone $0.5/tháng + DynamoDB (~0). Destroy `terraform/app` khi không dùng (mất data Mongo/PG/MySQL + cert; Let's Encrypt giới hạn 5 cert trùng tên/tuần); KHÔNG destroy `terraform/dns`.
 
 **Version + rollback (feedback tuần 1, làm 2026-11-30, user chọn semver + chỉ deploy khi tag):**
 - Push `main` = CI (test + build image `:<sha>`), KHÔNG deploy. Phát hành = git tag `<app>-v<x.y.z>` → `release.yml`
@@ -101,8 +105,15 @@ Mục đích học: network, DNS, cert, Dockerfile, compose, DB admin.
 - Trạng thái (30/11): terraform ci đã apply, commit đã push, **5 app release `v1.0.0` xanh**. Còn: kiểm tra `.env`/`deploy-history.log`
   trên server, thử rollback (go v1.1.0 → v1.0.0).
 
+- Bỏ Elastic IP (04/12): biến `use_eip` (mặc định false, `moved` aws_eip.app → [0] để không đổi IP khi bật lại). DNS trỏ `aws_instance.app.public_ip`
+  → sau mỗi lần start server phải `terraform apply`. Lần bỏ EIP: apply 2 lần (lần 1 xoá EIP, lần 2 DNS theo IP mới).
+
+- Tách repo (04/12): `git filter-repo` giữ lịch sử 29 commit; state Terraform copy tay (gitignore). Đổi `user_data` làm plan đòi
+  **thay server** → thêm `user_data` vào `ignore_changes`. ECR/compose/DynamoDB giữ tên `devops-lab` (đổi = tạo lại tài nguyên).
+  SHA commit đổi → image cũ không khớp: CI chạy lại bằng tay; `release.yml` dự phòng dùng image của commit được gắn tag.
+
 **Bài học / sự cố đã gặp** (giữ lại để nhớ):
-- `terraform plan` đòi replace server vì AMI SSM "current" đổi → `lifecycle { ignore_changes = [ami] }`. Đổi `instance_type` = stop/start tại chỗ, giữ đĩa + Elastic IP.
+- `terraform plan` đòi replace server vì AMI SSM "current" đổi → `lifecycle { ignore_changes = [ami] }`. Đổi `instance_type` = stop/start tại chỗ, giữ đĩa (IP public đổi → `terraform apply` để sửa DNS).
 - 502 sau deploy (25/11): nginx resolve tên upstream MỘT lần lúc start, container bị tạo lại có IP mới → edge giữ IP cũ. Sửa: `resolver 127.0.0.11 valid=10s ipv6=off;` + `set $upstream ...; proxy_pass $upstream;` ở edge và mọi frontend nginx.conf.
 - `depends_on` chỉ chờ container start, không chờ sẵn sàng → dùng healthcheck `service_healthy`, hoặc vòng chờ trong script (dynamodb-init).
 - CI OIDC `Not authorized to perform sts:AssumeRoleWithWebIdentity` (19/11): GitHub gửi `sub` dạng mới có ID số → trust policy chấp nhận cả 2 dạng (`github_repo_with_ids`). Debug: CloudTrail event `AssumeRoleWithWebIdentity` → `userName`.
