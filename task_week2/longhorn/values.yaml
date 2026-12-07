@@ -5,13 +5,13 @@
 persistence:
   # The chart creates a StorageClass named "longhorn" and makes it the cluster DEFAULT
   # (a PVC without storageClassName gets a Longhorn volume).
-  # Replicas = copies of each volume, each on a DIFFERENT node. Default is 3, but we only have 2 nodes:
-  # with 3 the volume would stay "Degraded" forever (the 3rd copy has nowhere to go).
-  defaultClassReplicaCount: 2
+  # Replicas = copies of each volume, each on a DIFFERENT node. 3 = the chart default, one copy per node
+  # (with only 2 nodes this was 2: a 3rd copy had nowhere to go and the volume stayed "Degraded").
+  defaultClassReplicaCount: 3
 
 defaultSettings:
   # Same thing for volumes created by hand in the Longhorn UI (one value per data engine: v1 = iSCSI, v2 = SPDK)
-  defaultReplicaCount: '{"v1":"2","v2":"2"}'
+  defaultReplicaCount: '{"v1":"3","v2":"3"}'
   # When a node dies, Kubernetes cannot confirm its pods stopped -> they stay "Terminating" forever, the volume stays
   # attached to the dead node, and the replacement pod waits forever. With this, Longhorn force-deletes such pods
   # (Deployment or StatefulSet) so the volume can move to a healthy node. Default: do-nothing.

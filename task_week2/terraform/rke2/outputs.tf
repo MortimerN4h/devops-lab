@@ -16,3 +16,11 @@ output "ssh_master" {
 output "ssh_worker" {
   value = "ssh -i ~/.ssh/devops-rke2 ubuntu@${aws_instance.node["worker"].private_ip}"
 }
+
+output "worker_2_private_ip" {
+  value = aws_instance.node["worker-2"].private_ip
+}
+
+output "ssh_worker_2" {
+  value = "ssh -i ~/.ssh/devops-rke2 ubuntu@${aws_instance.node["worker-2"].private_ip}"
+}

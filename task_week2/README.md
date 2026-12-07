@@ -1,9 +1,9 @@
-# Tuần 2 – Cluster RKE2 (1 master + 1 worker) + Longhorn trên EC2
+# Tuần 2 – Cluster RKE2 (1 master + 2 worker) + Longhorn trên EC2
 
 ```
 bastion ──SSH / kubectl :6443──► rke2-master (RKE2 server: API server, etcd, scheduler + chạy pod)
                                       ▲ :9345 join (token)
-                                 rke2-worker (RKE2 agent: kubelet + containerd, chỉ chạy pod)
+                        rke2-worker, rke2-worker-2 (RKE2 agent: kubelet + containerd, chỉ chạy pod)
          Longhorn: biến ổ đĩa của các node thành volume Kubernetes (PVC), có bản sao trên nhiều node
 ```
 
@@ -11,8 +11,9 @@ Phiên bản (kiểm tra 2026-11-25): RKE2 **v1.36.6+rke2r1** (kênh stable), Lo
 
 ## 1. Máy – Terraform
 
-[`terraform/rke2`](terraform/rke2): 2 × c7i-flex.large (2 vCPU, 4 GB), Ubuntu 24.04, đĩa 30/40 GB,
-hostname `rke2-master` / `rke2-worker`. Security group: mọi cổng giữa 2 node, SSH + 6443 chỉ từ bastion.
+[`terraform/rke2`](terraform/rke2): 3 × m7i-flex.large (2 vCPU, 8 GB), Ubuntu 24.04, đĩa 30/40/40 GB,
+hostname `rke2-master` / `rke2-worker` / `rke2-worker-2`. Security group: mọi cổng giữa các node, SSH + 6443 chỉ từ bastion.
+(Mục 1–7 làm với 2 node × c7i-flex.large (4 GB); mục 8 mở rộng lên 3 node × 8 GB.)
 
 ```bash
 ssh-keygen -t ed25519 -f ~/.ssh/devops-rke2 -N ""
@@ -219,3 +220,61 @@ kubectl -n longhorn-system get volumes.longhorn.io -w   # degraded -> healthy (C
 Chỉ thử với **worker**: master là etcd duy nhất, master chết = cả cluster dừng (production: 3 master).
 
 Dọn: `kubectl delete -f test/` (xoá PVC thì Longhorn xoá luôn volume, vì `reclaimPolicy: Delete`).
+
+## 8. Mở rộng lên 3 node (chuẩn bị cho database HA)
+
+Database HA (Postgres, MongoDB) chạy **3 member**, mỗi node một member. Mất 1 node thì vẫn còn 2/3, tức vẫn đủ
+đa số để bầu primary mới. Với 2 node, mất 1 node là mất đa số, nên HA không có thật.
+Cả 3 node cũng được nâng lên **m7i-flex.large (2 vCPU, 8 GB)**, vì 4 GB không đủ chỗ cho DB và app.
+
+Mô hình: **1 master + 2 worker**. Master không bị taint nên cũng nhận một member DB.
+Giới hạn: control plane chưa HA. Master chết thì pod đang chạy vẫn chạy, nhưng Kubernetes và operator của DB
+không xử lý được gì cho đến khi master sống lại. Production dùng 3 master.
+
+**8a. Terraform**: đổi cỡ 2 máy cũ và tạo `rke2-worker-2`.
+```bash
+cd task_week2/terraform/rke2
+terraform plan     # 1 to add, 2 to change, 0 to destroy. Không được có "destroy"
+terraform apply
+```
+Muốn đổi cỡ máy, AWS phải tắt máy trước. Terraform tự làm: stop → đổi `instance_type` → start, khoảng 1–2 phút mỗi máy.
+Lúc master tắt thì `kubectl` báo lỗi, đó là bình thường. RKE2 đã `enable` nên tự chạy lại khi máy bật.
+IP private không đổi khi stop/start, nên kubeconfig trên bastion vẫn dùng được.
+```bash
+watch -n 5 kubectl get nodes          # chờ rke2-master và rke2-worker Ready lại (Ctrl+C)
+```
+
+**8b. Chuẩn bị node mới cho Longhorn** (giống mục 5):
+```bash
+WORKER2=$(terraform output -raw worker_2_private_ip)
+ssh -i ~/.ssh/devops-rke2 ubuntu@$WORKER2 'sudo bash -s' < ../../longhorn/node-prep.sh
+```
+
+**8c. Join `rke2-worker-2`** (giống mục 3, chỉ đổi IP). Chạy trong `task_week2/terraform/rke2`, **cùng một terminal**
+(biến `$MASTER`, `$WORKER2` chỉ sống trong terminal đã tạo ra chúng):
+```bash
+cd ~/devops-tma/task_week2/terraform/rke2
+MASTER=$(terraform output -raw master_private_ip); WORKER2=$(terraform output -raw worker_2_private_ip)
+echo "master=$MASTER worker2=$WORKER2"                  # cả 2 phải có IP, không được trống
+TOKEN=$(ssh -i ~/.ssh/devops-rke2 ubuntu@$MASTER sudo cat /var/lib/rancher/rke2/server/node-token)
+printf 'server: https://%s:9345\ntoken: %s\n' "$MASTER" "$TOKEN" \
+  | ssh -i ~/.ssh/devops-rke2 ubuntu@$WORKER2 'sudo install -D -m 600 /dev/stdin /etc/rancher/rke2/config.yaml'
+unset TOKEN
+ssh -i ~/.ssh/devops-rke2 ubuntu@$WORKER2 'sudo test -s /etc/rancher/rke2/config.yaml && echo config OK'   # phải in: config OK
+ssh -i ~/.ssh/devops-rke2 ubuntu@$WORKER2 \
+  'curl -sfL https://get.rke2.io | sudo INSTALL_RKE2_VERSION=v1.36.6+rke2r1 INSTALL_RKE2_TYPE=agent sh - && sudo systemctl enable --now rke2-agent'
+watch -n 5 kubectl get nodes          # rke2-worker-2 Ready sau 1-2 phút
+kubectl label node rke2-worker-2 node-role.kubernetes.io/worker=true
+```
+Node không lên thì xem log agent: `ssh … ubuntu@$WORKER2 'sudo journalctl -u rke2-agent -n 20 --no-pager'`.
+`Error: --token is required` nghĩa là thiếu `config.yaml`: chạy lại lệnh `printf … | ssh … install` ở trên, rồi `sudo systemctl restart rke2-agent`.
+
+**8d. Longhorn 3 bản sao.** `values.yaml` đổi từ 2 lên 3. `helm upgrade` chỉ áp dụng cho volume **tạo mới**;
+volume cũ giữ số bản sao cũ (lúc này chưa có volume nào).
+```bash
+cd ~/devops-tma/task_week2/longhorn
+helm upgrade longhorn longhorn/longhorn -n longhorn-system --version 1.13.0 -f values.yaml
+kubectl -n longhorn-system get nodes.longhorn.io                          # 3 node, READY True, SCHEDULABLE True
+kubectl get sc longhorn -o jsonpath='{.parameters.numberOfReplicas}'; echo   # 3
+kubectl top nodes                                                         # mỗi node ~8 GB
+```
