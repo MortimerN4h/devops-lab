@@ -1,0 +1,18 @@
+# HEADLESS Service (clusterIP: None): no virtual IP, no load balancing.
+# Instead, DNS gets one record PER POD:  web-0.web.sts-lab.svc.cluster.local -> IP of pod web-0
+# That stable name is what databases use to find each other (e.g. "replicate from postgres-0").
+apiVersion: v1
+kind: Service
+metadata:
+  name: web                      # must equal the StatefulSet's spec.serviceName
+  namespace: sts-lab
+spec:
+  clusterIP: None                # this is what makes it headless
+  selector:
+    app: web
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP              # default
+  publishNotReadyAddresses: false  # default: a pod gets its DNS record only once it is Ready

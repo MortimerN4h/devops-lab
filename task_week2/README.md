@@ -278,3 +278,225 @@ kubectl -n longhorn-system get nodes.longhorn.io                          # 3 no
 kubectl get sc longhorn -o jsonpath='{.parameters.numberOfReplicas}'; echo   # 3
 kubectl top nodes                                                         # mỗi node ~8 GB
 ```
+
+## 9. StatefulSet: nền tảng của mọi database trên Kubernetes
+
+Mọi database chart hay operator ở các bước sau đều tạo **StatefulSet**. Phần này tự viết một cái nhỏ để thấy tận mắt
+nó khác Deployment ở đâu. Thư mục [`statefulset/`](statefulset):
+
+| File | Là gì |
+|---|---|
+| `namespace.yaml` | Namespace `sts-lab`, để dọn một lệnh là xong |
+| `headless-service.yaml` | Service **headless** (`clusterIP: None`): không có IP ảo, DNS trả về **từng pod**: `web-0.web`, `web-1.web`… |
+| `statefulset.yaml` | 3 pod nginx, **mỗi pod một volume Longhorn riêng**. Mỗi lần khởi động, pod ghi thêm 1 dòng `<giờ> started on node <node> as <pod>` vào volume của nó |
+
+| | Deployment | StatefulSet |
+|---|---|---|
+| Tên pod | ngẫu nhiên (`web-7d9f…`) | cố định, có thứ tự: `web-0`, `web-1`, `web-2` |
+| Volume | mọi pod dùng **chung** 1 PVC (hoặc không có) | mỗi pod **một PVC riêng** (`volumeClaimTemplates`): `data-web-0`… |
+| Pod bị tạo lại | tên mới, pod nào cũng như nhau | **cùng tên, cùng PVC**: dữ liệu đi theo pod sang node khác |
+| Thứ tự | tạo/xoá cùng lúc | tạo 0 → 1 → 2 (chờ Ready), xoá 2 → 1 → 0 |
+| DNS | 1 tên cho cả nhóm | thêm 1 tên **riêng cho từng pod** (qua headless Service) |
+
+Database cần đúng những điều này: `postgres-1` phải biết `postgres-0` là ai, và dữ liệu của nó không được lẫn với pod khác.
+
+Trong file có viết rõ cả các giá trị mặc định, mỗi giá trị kèm comment. Đáng chú ý:
+- `podManagementPolicy: OrderedReady`: tạo lần lượt từng pod.
+- `persistentVolumeClaimRetentionPolicy: Retain`: xoá StatefulSet hay scale xuống đều **giữ** PVC.
+- `podAntiAffinity` loại **preferred**: *muốn* mỗi pod một node, nhưng thiếu node thì vẫn cho 2 pod chung một node.
+
+**9a. Tạo và xem thứ tự**
+```bash
+cd ~/devops-tma/task_week2/statefulset
+kubectl apply -f namespace.yaml -f headless-service.yaml -f statefulset.yaml
+kubectl -n sts-lab get pod -w            # web-0 Running+Ready, RỒI mới có web-1, rồi web-2 (Ctrl+C)
+kubectl -n sts-lab get pod -o wide       # 3 pod trên 3 node khác nhau (nhờ podAntiAffinity)
+kubectl -n sts-lab get pvc               # data-web-0, data-web-1, data-web-2: mỗi pod một volume
+kubectl -n longhorn-system get volumes.longhorn.io   # 3 volume, mỗi cái 3 bản sao -> healthy
+```
+
+**9b. DNS riêng từng pod.** Chạy một pod tạm (`--rm`: tự xoá khi thoát) để hỏi từ bên trong cluster:
+```bash
+kubectl -n sts-lab run t --rm -it --restart=Never --image=busybox:1.37 -- sh
+  nslookup web                   # 3 IP: headless Service trả về IP của từng pod, không có IP ảo
+  wget -qO- web-0.web:8080       # "... started on node X as web-0"
+  wget -qO- web-2.web:8080       # pod khác, volume khác, nội dung khác
+  exit
+```
+
+**9c. Xoá pod: tên và dữ liệu quay lại**
+```bash
+kubectl -n sts-lab delete pod web-1
+kubectl -n sts-lab get pod -w            # web-1 được tạo lại, CÙNG TÊN (Ctrl+C khi Running)
+kubectl -n sts-lab exec web-1 -- cat /usr/share/nginx/html/index.html   # 2 dòng: lần chạy cũ + lần mới
+```
+Deployment cũng tạo lại pod, nhưng với tên mới. Ở StatefulSet, `web-1` gắn lại đúng PVC `data-web-1`.
+
+**9d. Scale xuống rồi lên: PVC được giữ**
+```bash
+kubectl -n sts-lab scale sts web --replicas=2    # chỉ xoá web-2 (pod số lớn nhất)
+kubectl -n sts-lab get pvc                       # data-web-2 VẪN CÒN (whenScaled: Retain)
+kubectl -n sts-lab scale sts web --replicas=3    # web-2 quay lại, gắn lại data-web-2
+kubectl -n sts-lab exec web-2 -- cat /usr/share/nginx/html/index.html   # có dòng cũ
+```
+
+**9e. Drain node (bảo trì có kế hoạch)**: dời mọi pod khỏi một node, kiểu trước khi nâng cấp hoặc reboot:
+```bash
+kubectl -n sts-lab get pod web-0 -o wide           # xem web-0 đang ở node nào, ví dụ rke2-worker-2
+kubectl drain rke2-worker-2 --ignore-daemonsets --delete-emptydir-data
+#   cordon  = đánh dấu node "không nhận pod mới"
+#   drain   = cordon + đuổi (evict) các pod đang chạy ở đó
+#   --ignore-daemonsets: pod của DaemonSet (canal, longhorn-manager…) phải ở lại, không đuổi
+#   --delete-emptydir-data: cho phép đuổi pod có thư mục tạm emptyDir (dữ liệu tạm đó bị mất)
+kubectl -n sts-lab get pod -o wide                 # web-0 chạy lại trên node khác
+kubectl -n sts-lab exec web-0 -- cat /usr/share/nginx/html/index.html   # dòng cũ (node cũ) + dòng mới (node mới)
+kubectl uncordon rke2-worker-2                     # cho node nhận pod lại
+```
+Volume Longhorn được **tháo khỏi node cũ và gắn vào node mới** (detach/attach), dữ liệu đi theo pod.
+Lúc này 2 pod chung một node, vì anti-affinity chỉ là *preferred*. Uncordon xong, Kubernetes **không** tự dời pod về.
+
+**9f. Dọn**
+```bash
+kubectl delete namespace sts-lab   # xoá pod, Service, StatefulSet VÀ PVC -> Longhorn xoá luôn volume
+kubectl -n longhorn-system get volumes.longhorn.io   # sau ~30 s: No resources found
+```
+Chỉ `kubectl delete sts web` thì **PVC vẫn còn** (`whenDeleted: Retain`): đây là cách để không mất dữ liệu khi xoá nhầm.
+
+**Database khác bài lab này ở đâu:**
+- **Ai là chính?** Mỗi pod ở đây độc lập. Database có một pod **primary** (ghi) và các pod **replica** (chép lại từ primary).
+  Phải có thứ quyết định ai là primary và bầu primary mới khi nó chết. Đó là việc của **operator** (giai đoạn 2, 3).
+- **Hai bản sao chồng nhau.** Database đã tự chép dữ liệu sang 3 pod, Longhorn lại chép mỗi volume 3 lần, thành 9 bản.
+  Giai đoạn 2 sẽ dùng StorageClass Longhorn **1 bản sao** cho database.
+- **Anti-affinity `required`.** Hai member database không bao giờ được nằm chung một node:
+  mất node đó là mất 2 member cùng lúc, mất luôn đa số.
+
+## 10. PostgreSQL HA với CloudNativePG
+
+**Operator** = một pod làm thay việc của DBA. Ta chỉ khai báo "muốn 1 cluster Postgres 3 instance" (object `Cluster`,
+một loại object mới do **CRD** của operator thêm vào Kubernetes). Operator tự làm phần còn lại: tạo pod và volume,
+cài streaming replication, **bầu primary mới khi primary chết**, đưa instance cũ về làm replica.
+
+Vì sao không dùng chart Bitnami quen thuộc: từ 2025 Bitnami ngừng cập nhật image miễn phí (chuyển sang `bitnamilegacy`).
+CloudNativePG là dự án CNCF, mã nguồn mở, cài bằng Helm.
+
+```
+              app ──► Service pg-rw ──► primary (đọc + ghi)
+                                            │ streaming replication (WAL)
+              app ──► Service pg-ro ──► replica, replica (chỉ đọc)
+ pg-1 / pg-2 / pg-3: mỗi pod một node (anti-affinity required), mỗi pod một PVC longhorn-db (1 bản sao)
+```
+
+**CloudNativePG KHÔNG dùng StatefulSet**: operator tự tạo từng pod và PVC (`pg-1`, `pg-2`…).
+StatefulSet chỉ biết "pod số N"; operator cần biết **pod nào là primary** để chọn đúng pod mà restart, promote
+hay nâng cấp. Ý tưởng vẫn giống mục 9: tên cố định, mỗi pod một volume riêng. (MongoDB ở bước sau thì dùng StatefulSet.)
+
+Thư mục [`postgres/`](postgres):
+
+| File | Là gì |
+|---|---|
+| `operator-values.yaml` | Values cho chart **operator** `cnpg/cloudnative-pg` 0.29.2 (operator 1.30.2). Toàn giá trị mặc định, viết ra để biết cài gì |
+| `storageclass-db.yaml` | StorageClass `longhorn-db`: **1 bản sao**, đặt ở node của pod (`dataLocality: best-effort`) |
+| `cluster-values.yaml` | Values cho chart `cnpg/cluster` 0.9.0: cluster `pg`, 3 instance, Postgres 17, 5 Gi mỗi instance |
+| `psql-client.yaml` | Pod có `psql`, kết nối **như một app thật**: host `pg-rw`, mật khẩu lấy từ Secret `pg-app` |
+
+Vì sao Longhorn chỉ 1 bản sao: Postgres đã tự giữ 3 bản (mỗi instance một bản, mỗi node một instance).
+Để Longhorn 3 bản thì mỗi byte nằm 9 nơi và mỗi lần ghi phải đi qua mạng 2 lớp. Mất một node thì mất một instance;
+2 instance còn lại vẫn đủ dữ liệu.
+
+Hai giá trị quan trọng trong `cluster-values.yaml`:
+- `topologyKey: kubernetes.io/hostname`: mặc định của chart là nhãn **zone**, mà node EC2 của mình không có nhãn đó,
+  nên anti-affinity sẽ không có tác dụng.
+- `podAntiAffinityType: required`: 2 instance **không bao giờ** nằm chung một node.
+
+**10a. Plugin `kubectl cnpg`**: lệnh xem trạng thái và promote. Trên bastion:
+```bash
+cd /tmp
+curl -LO https://github.com/cloudnative-pg/cloudnative-pg/releases/download/v1.30.2/kubectl-cnpg_1.30.2_linux_x86_64.tar.gz
+curl -LO https://github.com/cloudnative-pg/cloudnative-pg/releases/download/v1.30.2/cnpg-1.30.2-checksums.txt
+grep kubectl-cnpg_1.30.2_linux_x86_64.tar.gz cnpg-1.30.2-checksums.txt | sha256sum --check   # ...: OK
+tar -xzf kubectl-cnpg_1.30.2_linux_x86_64.tar.gz kubectl-cnpg && sudo install -m 755 kubectl-cnpg /usr/local/bin/
+rm kubectl-cnpg*  cnpg-1.30.2-checksums.txt
+kubectl cnpg version      # kubectl tự tìm chương trình tên kubectl-<x> trong PATH -> "kubectl <x>"
+```
+
+**10b. Operator**
+```bash
+cd ~/devops-tma/task_week2/postgres
+helm repo add cnpg https://cloudnative-pg.github.io/charts && helm repo update cnpg
+helm install cnpg cnpg/cloudnative-pg -n cnpg-system --create-namespace --version 0.29.2 -f operator-values.yaml --wait
+kubectl -n cnpg-system get pod              # cnpg-cloudnative-pg-... Running
+kubectl get crd | grep cnpg                 # clusters, backups, poolers, databases...: các loại object mới
+```
+
+**10c. StorageClass và cluster**
+```bash
+kubectl apply -f storageclass-db.yaml
+helm install pg cnpg/cluster -n databases --create-namespace --version 0.9.0 -f cluster-values.yaml
+kubectl -n databases get pod -o wide -w     # pg-1 (initdb) rồi pg-2, pg-3 (chép từ pg-1); mỗi pod một node. Ctrl+C
+kubectl cnpg status pg -n databases         # Primary, 2 replica "streaming", độ trễ replication
+kubectl -n databases get svc                # pg-rw (primary), pg-ro (replica), pg-r (bất kỳ)
+kubectl -n databases get secret             # pg-app (user app), pg-superuser (postgres): operator tự sinh mật khẩu
+kubectl -n longhorn-system get volumes.longhorn.io   # 3 volume, mỗi cái 1 bản sao, nằm đúng node của pod
+```
+
+**10d. Ghi và đọc như một app**
+```bash
+kubectl apply -f psql-client.yaml
+kubectl -n databases exec -it psql-client -- psql          # vào pg-rw = primary
+  create table notes(id serial primary key, body text, at timestamptz default now());
+  insert into notes(body) values ('first row');
+  select inet_server_addr(), pg_is_in_recovery();          -- IP của primary, false = không phải replica
+  \q
+kubectl -n databases exec psql-client -- env PGHOST=pg-ro psql -c "select inet_server_addr(), pg_is_in_recovery(), count(*) from notes"
+#   IP của một replica, true, 1: dòng vừa ghi đã được chép sang
+```
+
+**10e. Primary chết (xoá pod)**
+```bash
+kubectl cnpg status pg -n databases | grep -i primary      # ví dụ pg-1
+kubectl -n databases delete pod pg-1
+kubectl -n databases get cluster pg -w      # PRIMARY đổi sang pg-2 hoặc pg-3 sau ~2-5 giây. Ctrl+C
+kubectl -n databases exec psql-client -- psql -c "insert into notes(body) values ('after failover'); select * from notes"
+kubectl cnpg status pg -n databases         # pg-1 quay lại làm REPLICA (không giành lại vai primary)
+```
+App luôn gọi `pg-rw`. Service này tự trỏ sang primary mới, nên app không cần sửa cấu hình gì.
+
+**10f. Mất cả node đang chạy primary**
+```bash
+kubectl -n databases get pod -l cnpg.io/instanceRole=primary -o wide   # primary ở node nào, ví dụ rke2-worker
+ID=$(aws ec2 describe-instances --filters "Name=tag:Name,Values=devops-rke2-worker" "Name=instance-state-name,Values=running" \
+  --query "Reservations[0].Instances[0].InstanceId" --output text)
+aws ec2 stop-instances --force --instance-ids $ID
+watch -n 2 'kubectl get nodes; kubectl -n databases get cluster pg'
+```
+Kết quả khi chạy thử: khoảng **80–100 giây** sau mới ghi được lại, và **không mất dòng nào**.
+Lâu hơn 10e vì Kubernetes cần ~40 giây mới đánh dấu node `NotReady`, rồi operator mới bầu primary mới.
+Ngay sau khi đổi primary, `psql` có thể báo `Connection refused` vài giây trong lúc instance mới nhận vai primary.
+
+Trong lúc node còn tắt:
+- **`kubectl cnpg status` bị treo, không in gì.** Lệnh hỏi trực tiếp từng instance, mà instance trên node chết không trả lời.
+  Dùng `kubectl -n databases get cluster pg` (chỉ đọc object `Cluster`).
+- **Instance trên node chết kẹt `Terminating`, cluster chạy 2/3.** Volume `longhorn-db` của nó chỉ có 1 bản sao,
+  nằm trên chính node đó, nên instance này không chạy được ở node khác. Bật node lại là nó tự về.
+```bash
+kubectl -n databases exec psql-client -- psql -c "insert into notes(body) values ('after node loss'); select * from notes"
+aws ec2 start-instances --instance-ids $ID
+kubectl -n databases get cluster pg -w      # 3/3, "Cluster in healthy state"; instance cũ tự chép bù và làm replica
+```
+
+**10g. Đổi primary có kế hoạch (switchover)**, ví dụ trước khi bảo trì node:
+```bash
+kubectl cnpg promote pg pg-3 -n databases   # pg-3 lên primary, primary cũ xuống replica, không mất dữ liệu
+kubectl cnpg status pg -n databases
+```
+`enablePDB: true` tạo **PodDisruptionBudget**: giới hạn số instance mà `kubectl drain` được đuổi cùng lúc.
+Nên trước khi drain node đang chạy primary, promote một replica ở node khác như trên rồi mới drain
+(mình chưa thử drain node primary trên cluster này).
+
+**Gỡ** (khi cần làm lại từ đầu):
+```bash
+kubectl delete -f psql-client.yaml; helm uninstall pg -n databases; kubectl delete ns databases
+helm uninstall cnpg -n cnpg-system; kubectl delete ns cnpg-system
+kubectl get crd -o name | grep postgresql.cnpg.io | xargs kubectl delete   # helm cố tình giữ lại CRD
+kubectl delete -f storageclass-db.yaml
+```

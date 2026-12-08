@@ -1,0 +1,90 @@
+# Learning StatefulSet: 3 nginx pods, each with ITS OWN Longhorn volume.
+# At every start, a pod appends one line "<time> started on node <node> as <pod>" to index.html on its volume,
+# so after each test "curl" shows whether the data survived and where the pod ran.
+#
+# StatefulSet vs Deployment:
+#   - pod names are fixed and ordered: web-0, web-1, web-2 (a Deployment uses random names)
+#   - each pod gets its own PVC from volumeClaimTemplates: data-web-0, data-web-1, data-web-2
+#   - a recreated pod gets the SAME name and the SAME PVC back (its data follows it to any node)
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: web
+  namespace: sts-lab
+spec:
+  serviceName: web                     # the headless Service that gives each pod its DNS name
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  podManagementPolicy: OrderedReady    # default: create web-0, wait Ready, then web-1... ; delete in reverse
+  updateStrategy:
+    type: RollingUpdate                # default: on a template change, replace pods one by one, highest ordinal first
+    rollingUpdate:
+      partition: 0                     # default: update all pods (N = only pods with ordinal >= N)
+  revisionHistoryLimit: 10             # default
+  minReadySeconds: 0                   # default
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain                # default: deleting the StatefulSet KEEPS the PVCs (data is never deleted by accident)
+    whenScaled: Retain                 # default: scaling 3 -> 2 keeps data-web-2; scaling back up reuses it
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      terminationGracePeriodSeconds: 30   # default
+      securityContext:
+        fsGroup: 101                   # the volume is made writable for group 101 (the nginx user in this image)
+      affinity:
+        podAntiAffinity:
+          # Prefer one pod per node. "preferred" = a wish: if a node is missing, 2 pods may share a node.
+          # Databases later use "required" = a rule: never 2 members on the same node.
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname   # "different node" = different hostname label
+                labelSelector:
+                  matchLabels:
+                    app: web
+      containers:
+        - name: nginx
+          image: nginxinc/nginx-unprivileged:1.29-alpine   # runs as user 101, listens on 8080 (no root needed)
+          imagePullPolicy: IfNotPresent                    # default for a tag that is not "latest"
+          command: ["sh", "-c"]
+          args:
+            - echo "$(date -u +%FT%TZ) started on node $NODE_NAME as $(hostname)" >> /usr/share/nginx/html/index.html;
+              exec nginx -g 'daemon off;'
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName   # "downward API": Kubernetes tells the pod which node it runs on
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP                  # default
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 10                # default
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: data
+              mountPath: /usr/share/nginx/html
+  # One PVC per pod, named <template name>-<pod name>: data-web-0, data-web-1, data-web-2
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        storageClassName: longhorn     # also the cluster default; written out on purpose
+        accessModes: ["ReadWriteOnce"] # one node at a time can mount it
+        volumeMode: Filesystem         # default (Block = raw disk without a filesystem)
+        resources:
+          requests:
+            storage: 1Gi

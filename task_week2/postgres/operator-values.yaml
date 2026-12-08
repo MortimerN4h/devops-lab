@@ -1,0 +1,12 @@
+# CloudNativePG OPERATOR (chart cnpg/cloudnative-pg 0.29.2 = operator 1.30.2).
+# The operator is a pod that watches "Cluster" objects and does the DBA work: creates the Postgres pods and
+# volumes, sets up streaming replication, picks a new primary when the old one dies, rotates passwords...
+# All values below are the chart defaults, written out to show what is installed.
+#   helm show values cnpg/cloudnative-pg --version 0.29.2
+replicaCount: 1          # default: one operator pod (if it is down, running databases keep running, only changes wait)
+crds:
+  create: true           # default: install the CRDs (Cluster, Backup, Pooler, Database...) = new object types
+config:
+  clusterWide: true      # default: watch Cluster objects in EVERY namespace
+monitoring:
+  podMonitorEnabled: false   # default: no Prometheus Operator in this cluster

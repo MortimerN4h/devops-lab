@@ -1,0 +1,34 @@
+# A pod with the psql client that connects like a real application would:
+# host = Service pg-rw (always the CURRENT primary), password from the Secret the operator created (pg-app).
+# The password never appears on a command line or in this file.
+#   kubectl -n databases exec -it psql-client -- psql       (PGHOST/PGUSER/PGDATABASE/PGPASSWORD come from env)
+apiVersion: v1
+kind: Pod
+metadata:
+  name: psql-client
+  namespace: databases
+spec:
+  restartPolicy: Always                    # default
+  containers:
+    - name: psql
+      image: ghcr.io/cloudnative-pg/postgresql:17   # same image as the cluster, only its psql is used
+      imagePullPolicy: IfNotPresent        # default for a fixed tag
+      command: ["sleep", "infinity"]       # stay alive; we run psql with "kubectl exec"
+      env:
+        - name: PGHOST
+          value: pg-rw                     # pg-rw = primary (read/write); try pg-ro for the replicas
+        - name: PGUSER
+          value: app
+        - name: PGDATABASE
+          value: app
+        - name: PGPASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: pg-app                 # created by the operator: username, password, host, uri...
+              key: password
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          memory: 128Mi

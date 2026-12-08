@@ -1,0 +1,42 @@
+# One PostgreSQL HA cluster, chart cnpg/cluster 0.9.0 (it renders a CloudNativePG "Cluster" object).
+#   helm show values cnpg/cluster --version 0.9.0
+# Result: 3 pods pg-1, pg-2, pg-3 (one per node): 1 primary (read/write) + 2 replicas (streaming replication),
+# and 3 Services: pg-rw -> primary, pg-ro -> replicas only, pg-r -> any instance.
+fullnameOverride: pg          # names: Cluster "pg", pods pg-1..3, Services pg-rw / pg-ro / pg-r
+type: postgresql              # default (other choices: postgis, timescaledb)
+mode: standalone              # default: a new empty cluster (not a recovery or a replica of another cluster)
+version:
+  postgresql: "17"            # image ghcr.io/cloudnative-pg/postgresql:17 (chart default is 16)
+
+cluster:
+  instances: 3                # 1 primary + 2 replicas
+  imagePullPolicy: IfNotPresent   # default
+  storage:
+    size: 5Gi
+    storageClass: longhorn-db # 1 Longhorn replica: Postgres already keeps 3 copies (see storageclass-db.yaml)
+  affinity:
+    enablePodAntiAffinity: true          # default
+    topologyKey: kubernetes.io/hostname  # chart default is a ZONE label, which our EC2 nodes do not have
+    podAntiAffinityType: required        # NEVER 2 instances on one node (default "preferred" would allow it)
+  resources:
+    requests:
+      cpu: 100m
+      memory: 512Mi
+    limits:
+      memory: 1Gi
+  postgresql:
+    parameters:
+      max_connections: "100"   # Postgres default; Odoo + Fineract + one more app fit easily
+      shared_buffers: "128MB"  # Postgres default; fits the 1Gi memory limit
+  primaryUpdateStrategy: unsupervised   # default: on an upgrade the operator also moves the primary by itself
+  primaryUpdateMethod: switchover       # default: make a replica the new primary, instead of restarting the primary
+  enablePDB: true                       # default: PodDisruptionBudget, a drain may not evict the primary + a replica together
+  enableSuperuserAccess: true           # default: Secret pg-superuser (user postgres); handy while learning
+  initdb:
+    database: app             # default: first database "app", owner "app"; password in Secret pg-app
+    owner: app
+  monitoring:
+    enabled: false            # default: no Prometheus Operator in this cluster
+
+backups:
+  enabled: false              # default; backups to S3 come later

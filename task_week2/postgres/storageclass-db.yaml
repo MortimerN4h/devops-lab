@@ -1,0 +1,18 @@
+# Longhorn StorageClass for databases that copy their data themselves (Postgres replicas, MongoDB replica set).
+# The database already keeps 3 copies (one per instance, one per node). With the normal "longhorn" class
+# (3 replicas) every byte would be stored 3 x 3 = 9 times, and every write would cross the network twice.
+# So: 1 Longhorn replica per volume, kept on the node where the pod runs.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: longhorn-db
+provisioner: driver.longhorn.io
+parameters:
+  numberOfReplicas: "1"            # the database replicates, not the storage
+  dataLocality: "best-effort"      # keep that 1 replica on the pod's node (fast local disk); move it there if needed
+  staleReplicaTimeout: "30"        # chart default (minutes before a failed replica is cleaned up)
+  fsType: "ext4"                   # default filesystem
+  dataEngine: "v1"                 # default engine (iSCSI)
+reclaimPolicy: Delete              # default: deleting the PVC deletes the volume
+allowVolumeExpansion: true         # a PVC can be made bigger later
+volumeBindingMode: Immediate       # default

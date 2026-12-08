@@ -1,0 +1,6 @@
+# Separate namespace for the StatefulSet lab: one "kubectl delete namespace sts-lab" cleans everything except
+# the Longhorn volumes, which are removed together with their PVCs (reclaimPolicy: Delete).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sts-lab
