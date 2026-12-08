@@ -1,0 +1,40 @@
+# A pod with mongosh that connects like an application: the replica set address + a user from a Secret.
+# Passwords never appear in this file or on the bastion's command line.
+#   kubectl -n mongodb exec -it mongo-client -- sh -c 'mongosh "$APP_URI"'      (user app, database app)
+#   kubectl -n mongodb exec -it mongo-client -- sh -c 'mongosh "$ADMIN_URI"'    (clusterAdmin: rs.status(), rs.stepDown())
+#
+# The URI lists the replica set name (replicaSet=rs0), not one pod: the driver asks any member who the PRIMARY is,
+# sends writes there, and follows the new primary by itself after a failover. MongoDB needs no "rw" Service.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: mongo-client
+  namespace: mongodb
+spec:
+  restartPolicy: Always                     # default
+  containers:
+    - name: mongosh
+      image: percona/percona-server-mongodb:8.0.38-16   # same image as the cluster, only its mongosh is used
+      imagePullPolicy: IfNotPresent         # default for a fixed tag
+      command: ["sleep", "infinity"]
+      env:
+        - name: APP_PASSWORD
+          valueFrom:
+            secretKeyRef: { name: mongo-app-password, key: password }   # made by hand (README 11b)
+        - name: ADMIN_USER
+          valueFrom:
+            secretKeyRef: { name: mongo-secrets, key: MONGODB_CLUSTER_ADMIN_USER }      # made by the operator
+        - name: ADMIN_PASSWORD
+          valueFrom:
+            secretKeyRef: { name: mongo-secrets, key: MONGODB_CLUSTER_ADMIN_PASSWORD }
+        # $(VAR) = Kubernetes fills in a variable defined ABOVE in this list
+        - name: APP_URI
+          value: mongodb://app:$(APP_PASSWORD)@mongo-rs0.mongodb.svc.cluster.local/app?replicaSet=rs0&authSource=admin
+        - name: ADMIN_URI
+          value: mongodb://$(ADMIN_USER):$(ADMIN_PASSWORD)@mongo-rs0.mongodb.svc.cluster.local/admin?replicaSet=rs0
+      resources:
+        requests:
+          cpu: 10m
+          memory: 64Mi
+        limits:
+          memory: 256Mi

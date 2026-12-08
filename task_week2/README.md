@@ -493,10 +493,135 @@ kubectl cnpg status pg -n databases
 Nên trước khi drain node đang chạy primary, promote một replica ở node khác như trên rồi mới drain
 (mình chưa thử drain node primary trên cluster này).
 
+**10h. Replica hỏng: xây lại từ primary.** Đã gặp thật: sau khi force-stop `rke2-worker` (bài thử Mongo ở mục 11),
+replica `pg-1` trên node đó `CrashLoopBackOff`, log báo `PANIC: could not locate a valid checkpoint record`
+(file WAL trên volume của nó bị hỏng sau lần tắt đột ngột). Primary và replica còn lại vẫn bình thường, không mất dữ liệu.
+Không sửa tay volume hỏng: xoá instance đó, operator tạo lại và **chép toàn bộ dữ liệu từ primary** (`pg_basebackup`):
+```bash
+kubectl -n databases get cluster pg                     # READY 2/3
+kubectl -n databases logs pg-1 -c postgres --previous | grep -E 'PANIC|FATAL'   # xem lý do
+kubectl cnpg destroy pg 1 -n databases                  # xoá pod + PVC của instance 1 (chỉ của nó)
+kubectl -n databases get cluster pg -w                  # pg-1 mới, volume mới, 3/3 healthy (~1-2 phút)
+```
+Đây là cái giá của Longhorn 1 bản sao: volume hỏng thì không còn bản nào khác để Longhorn sửa.
+Bù lại, Postgres vẫn còn 2 bản đầy đủ trên 2 node kia. Chỉ được `destroy` **replica**, không bao giờ destroy primary.
+
 **Gỡ** (khi cần làm lại từ đầu):
 ```bash
 kubectl delete -f psql-client.yaml; helm uninstall pg -n databases; kubectl delete ns databases
 helm uninstall cnpg -n cnpg-system; kubectl delete ns cnpg-system
 kubectl get crd -o name | grep postgresql.cnpg.io | xargs kubectl delete   # helm cố tình giữ lại CRD
 kubectl delete -f storageclass-db.yaml
+```
+
+## 11. MongoDB replica set với Percona Operator
+
+Cùng ý tưởng như mục 10, nhưng cho MongoDB: **Percona Operator for MongoDB** (mã nguồn mở, cài bằng Helm).
+Replica set **`rs0` có 3 member**: 1 PRIMARY (ghi) + 2 SECONDARY (chép lại qua oplog). Khác Postgres ở 3 điểm:
+
+| | Postgres (CloudNativePG) | MongoDB (Percona) |
+|---|---|---|
+| Pod | operator tự tạo từng pod | **StatefulSet** `mongo-rs0`: `mongo-rs0-0`, `-1`, `-2` (như mục 9) |
+| Ai bầu primary mới | **operator** (cần Kubernetes báo node chết) | **các member tự bầu** (heartbeat 2 giây, cần đa số 2/3) |
+| App tìm primary | Service `pg-rw` luôn trỏ vào primary | driver tự hỏi replica set ai là primary (`replicaSet=rs0` trong URI), không cần Service riêng |
+
+Thư mục [`mongodb/`](mongodb):
+
+| File | Là gì |
+|---|---|
+| `operator-values.yaml` | Chart `percona/psmdb-operator` 1.23.2 (operator 1.23.1). Operator chỉ quản lý cluster trong namespace của nó |
+| `cluster-values.yaml` | Chart `percona/psmdb-db` 1.23.4: replica set 3 member, MongoDB 8.0, 3 Gi `longhorn-db` mỗi member, user `app` |
+| `mongo-client.yaml` | Pod có `mongosh`, mật khẩu lấy từ Secret; biến `$APP_URI` (user app) và `$ADMIN_URI` (clusterAdmin) |
+
+Những chỗ khác mặc định của chart, đều có comment giải thích trong file:
+- **`sharding.enabled: false`**: mặc định chart **bật** sharding, tức thêm 3 config server và 3 router `mongos` (6 pod nữa).
+  Một replica set là đủ cho bài này.
+- **`backup.enabled: false`, `logcollector.enabled: false`**: mặc định mỗi pod có thêm 2 sidecar (backup agent, Fluent Bit).
+- **Image `8.0.38-16` thay vì `8.0.32-14` (mặc định)**: bản mặc định **không chạy được** trên node của mình.
+  Ubuntu 24.04 trên AWS dùng kernel **7.0**, mà MongoDB bản đó từ chối kernel ≥ 6.19
+  (`MongoDB cannot start: Linux kernel versions 6.19 and newer has a known incompatibility`, SERVER-121912).
+  Pod `CrashLoopBackOff` **không in log nào** (do cờ `--quiet`). Tìm ra bằng cách chạy `mongod` thử trong một pod tạm.
+- **CPU `requests: 50m`** (chart: 300m): `requests` là phần scheduler **đặt chỗ trước** trên node, không phải mức dùng thật.
+  Master đã đặt chỗ ~1.9/2 vCPU cho control plane, Longhorn và `pg-3`, nên member thứ 3 bị `Pending: Insufficient cpu`.
+  Xem: `kubectl describe node rke2-master | grep -A8 "Allocated resources"`.
+
+**11a. Operator**
+```bash
+cd ~/devops-tma/task_week2/mongodb
+helm repo add percona https://percona.github.io/percona-helm-charts/ && helm repo update percona
+helm install psmdb-operator percona/psmdb-operator -n mongodb --create-namespace --version 1.23.2 -f operator-values.yaml --wait
+kubectl -n mongodb get pod                  # psmdb-operator-... Running
+```
+
+**11b. Mật khẩu cho user `app`**: tạo thẳng trong cluster, không qua file, không hiện ra màn hình:
+```bash
+kubectl -n mongodb create secret generic mongo-app-password --from-literal=password="$(openssl rand -hex 16)"
+#   openssl rand -hex 16 = 32 ký tự ngẫu nhiên; $( ) đưa thẳng vào lệnh, không in ra
+```
+
+**11c. Replica set**
+```bash
+helm install mongo percona/psmdb-db -n mongodb --version 1.23.4 -f cluster-values.yaml
+kubectl -n mongodb get psmdb mongo -w       # initializing -> ready (3-5 phút). Ctrl+C
+kubectl -n mongodb get sts,pod,pvc -o wide  # StatefulSet mongo-rs0, 3 pod trên 3 node, PVC mongod-data-mongo-rs0-N
+kubectl -n mongodb get secret               # mongo-secrets (5 user quản trị, operator tự sinh), mongo-ssl (chứng chỉ TLS)
+```
+Pod kẹt `Pending` hay `CrashLoopBackOff` thì `kubectl -n mongodb describe pod <tên>` (phần Events) và
+`kubectl -n mongodb logs <tên> -c mongod --previous`. Sửa values xong `helm upgrade` rồi **xoá pod hỏng**:
+StatefulSet này cập nhật kiểu `OnDelete` (operator quyết định lúc restart), pod cũ không tự nhận cấu hình mới.
+
+**11d. Kết nối như một app**
+```bash
+kubectl apply -f mongo-client.yaml
+kubectl -n mongodb exec -it mongo-client -- sh -c 'mongosh "$ADMIN_URI"'
+  rs.status().members.forEach(m => print(m.name, m.stateStr))   // 1 PRIMARY, 2 SECONDARY
+  exit
+kubectl -n mongodb exec -it mongo-client -- sh -c 'mongosh "$APP_URI"'
+  db.notes.insertOne({body: "first doc", at: new Date()})
+  db.notes.find()
+  db.hello().primary          // member nào đang nhận lệnh ghi
+  db.getSiblingDB("admin").system.users.find()   // lỗi "not authorized": user app chỉ có readWrite trên db app
+  exit
+```
+
+**11e. Primary chết (xoá pod)**
+```bash
+kubectl -n mongodb exec mongo-client -- sh -c 'mongosh "$ADMIN_URI" --quiet --eval "db.hello().primary"'   # ví dụ mongo-rs0-2
+kubectl -n mongodb delete pod mongo-rs0-2
+kubectl -n mongodb exec mongo-client -- sh -c 'mongosh "$ADMIN_URI" --quiet --eval "db.hello().primary"'   # member khác, ~1 giây
+kubectl -n mongodb exec mongo-client -- sh -c 'mongosh "$APP_URI" --quiet --eval "db.notes.insertOne({body: \"after failover\"}); db.notes.countDocuments()"'
+```
+Pod bị xoá mất ~60 giây mới chạy lại (MongoDB được 60 giây để tắt cho sạch), rồi vào lại làm SECONDARY.
+
+**11f. Đổi primary có kế hoạch (stepDown)**
+```bash
+kubectl -n mongodb exec mongo-client -- sh -c 'mongosh "$ADMIN_URI" --quiet --eval "rs.stepDown(60)"'
+#   primary nhường vai, 60 giây không được ứng cử lại; báo lỗi mất kết nối là bình thường (primary cũ đóng kết nối)
+kubectl -n mongodb exec mongo-client -- sh -c 'mongosh "$ADMIN_URI" --quiet --eval "rs.status().members.forEach(m => print(m.name, m.stateStr))"'
+```
+
+**11g. Mất cả node đang chạy primary.** Không tắt **master** (tắt master = mất cả control plane): nếu primary đang ở
+`rke2-master` thì `stepDown` (11f) cho nó sang worker trước.
+```bash
+kubectl -n mongodb get pod -o wide          # primary ở node nào (theo 11e), ví dụ rke2-worker
+ID=$(aws ec2 describe-instances --filters "Name=tag:Name,Values=devops-rke2-worker" "Name=instance-state-name,Values=running" \
+  --query "Reservations[0].Instances[0].InstanceId" --output text)
+aws ec2 stop-instances --force --instance-ids $ID
+kubectl -n mongodb exec mongo-client -- sh -c 'mongosh "$APP_URI" --quiet --eval "db.notes.insertOne({body: \"after node loss\"}); db.notes.countDocuments()"'
+kubectl -n mongodb exec mongo-client -- sh -c 'mongosh "$ADMIN_URI" --quiet --eval "rs.status().members.forEach(m => print(m.name, m.stateStr, m.electionDate || \"\"))"'
+#   member trên node chết: (not reachable/healthy); electionDate của primary mới ~1-2 giây sau lúc tắt máy
+aws ec2 describe-instances --instance-ids $ID --query "Reservations[0].Instances[0].StateTransitionReason" --output text   # giờ tắt
+aws ec2 start-instances --instance-ids $ID
+kubectl -n mongodb get psmdb mongo -w       # ready, member cũ tự chép bù và làm SECONDARY
+```
+Kết quả khi chạy thử: AWS ghi tắt máy lúc 08:27:31, MongoDB bầu primary mới lúc 08:27:32.
+Nhanh hơn Postgres (~90 giây) vì các member tự bầu, không phải chờ Kubernetes đánh dấu node `NotReady`.
+Bài này tắt cùng node với một instance Postgres: sau đó kiểm tra `kubectl -n databases get cluster pg` (xem 10h).
+
+**Gỡ**
+```bash
+kubectl delete -f mongo-client.yaml; helm uninstall mongo -n mongodb
+kubectl -n mongodb delete pvc --all         # chart KHÔNG xoá PVC (an toàn dữ liệu), phải xoá tay
+helm uninstall psmdb-operator -n mongodb; kubectl delete ns mongodb
+kubectl get crd -o name | grep psmdb.percona.com | xargs kubectl delete
 ```

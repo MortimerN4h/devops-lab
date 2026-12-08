@@ -1,0 +1,66 @@
+# One MongoDB replica set "rs0" with 3 members (chart percona/psmdb-db 1.23.4, Percona Server for MongoDB 8.0).
+#   helm show values percona/psmdb-db --version 1.23.4
+# Result: StatefulSet mongo-rs0 -> pods mongo-rs0-0, -1, -2 (one per node): 1 PRIMARY + 2 SECONDARY,
+# headless Service mongo-rs0, Secret mongo-secrets (admin users), Secret mongo-ssl (TLS certificates).
+fullnameOverride: mongo          # names: mongo-rs0-0..2, Service mongo-rs0, Secret mongo-secrets
+crVersion: 1.23.1                # default: must match the operator version
+image:
+  repository: percona/percona-server-mongodb   # default
+  # Chart default 8.0.32-14 does NOT start on our nodes: Ubuntu 24.04 on AWS runs Linux kernel 7.0, and MongoDB
+  # refuses kernels >= 6.19 ("MongoDB cannot start: Linux kernel versions 6.19 and newer has a known incompatibility",
+  # SERVER-121912) -> pod in CrashLoopBackOff. 8.0.38-16 (2026-11-13) starts fine on kernel 7.0 (tested).
+  tag: 8.0.38-16
+imagePullPolicy: IfNotPresent    # chart default is Always (re-download at every pod start)
+updateStrategy: SmartUpdate      # default: on an upgrade, secondaries first, the primary last (after a step-down)
+tls:
+  mode: preferTLS                # default: TLS accepted (the operator makes self-signed certs), plain connections still allowed
+
+replsets:
+  rs0:
+    name: rs0
+    size: 3                      # default: 3 voting members; losing 1 keeps the majority (2 of 3)
+    affinity:
+      antiAffinityTopologyKey: kubernetes.io/hostname   # default: never 2 members on one node
+    podDisruptionBudget:
+      maxUnavailable: 1          # default: a drain may stop only 1 member at a time
+    resources:
+      requests:
+        # chart default 300m. requests = what the scheduler RESERVES on a node (not what is used).
+        # The master already reserves ~1.9 of its 2 vCPU for the control plane, Longhorn and pg-3,
+        # so even 100m did not fit there (mongo-rs0-2 stayed Pending: "Insufficient cpu").
+        cpu: 50m
+        memory: 512Mi            # chart default 1Gi
+      limits:
+        cpu: 600m                # default
+        memory: 1Gi              # default; MongoDB sizes its cache (WiredTiger) from this limit
+    volumeSpec:
+      pvc:
+        storageClassName: longhorn-db   # 1 Longhorn replica: the replica set already keeps 3 copies
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 3Gi         # default
+
+sharding:
+  enabled: false                 # chart default TRUE = +3 config servers +3 mongos routers (6 more pods). Not needed here
+
+backup:
+  enabled: false                 # chart default true = a backup agent next to each member; no backup storage yet
+
+logcollector:
+  enabled: false                 # chart default true = a Fluent Bit sidecar in each pod (another 200m CPU each)
+
+pmm:
+  enabled: false                 # default: no Percona Monitoring and Management server
+
+# Application user, created by the operator. The password is NOT in git: it lives in a Secret made by hand
+# (see README). Role readWrite only on database "app": the user cannot touch other databases.
+users:
+  - name: app
+    db: admin                    # where the user is defined (the "authentication database")
+    passwordSecretRef:
+      name: mongo-app-password
+      key: password
+    roles:
+      - name: readWrite
+        db: app

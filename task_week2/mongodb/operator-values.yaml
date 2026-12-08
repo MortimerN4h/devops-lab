@@ -1,0 +1,7 @@
+# Percona Operator for MongoDB (chart percona/psmdb-operator 1.23.2 = operator 1.23.1).
+# Like CloudNativePG for Postgres: it watches "PerconaServerMongoDB" objects and creates the StatefulSet,
+# the Services, the users/passwords and the TLS certificates, then keeps the replica set healthy.
+#   helm show values percona/psmdb-operator --version 1.23.2
+replicaCount: 1              # default
+watchAllNamespaces: false    # default: the operator only manages clusters in ITS OWN namespace (mongodb)
+disableTelemetry: true       # default false: do not send anonymous usage data to Percona
