@@ -29,3 +29,6 @@ kubeconfig*
 
 # Written by deploy.sh on the server: which version each app got, and when
 deploy-history.log
+
+# Agent context file (local only, like DAILY_REPORT.md)
+CLAUDE.md

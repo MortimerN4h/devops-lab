@@ -379,6 +379,47 @@ cài streaming replication, **bầu primary mới khi primary chết**, đưa in
 Vì sao không dùng chart Bitnami quen thuộc: từ 2025 Bitnami ngừng cập nhật image miễn phí (chuyển sang `bitnamilegacy`).
 CloudNativePG là dự án CNCF, mã nguồn mở, cài bằng Helm.
 
+### Helm và operator: ai làm gì (đọc trước khi cài, dùng cho cả mục 10 và 11)
+
+Mỗi database cài bằng **2 lần `helm install`**, mỗi lần một chart. Mình không viết chart, chỉ viết file values
+(những giá trị muốn khác mặc định). Ví dụ với MongoDB:
+
+```
+ LẦN 1: cài operator (1 lần cho cả namespace/cluster)
+ operator-values.yaml + chart percona/psmdb-operator ──helm install──► CRD "PerconaServerMongoDB" (dạy K8s loại object mới)
+                                                                     ► ServiceAccount + Role (quyền tạo pod, sts, secret...)
+                                                                     ► Deployment psmdb-operator
+                                                                         └─ pod chạy image percona-server-mongodb-operator
+                                                                            (chương trình Go, chỉ biết quản lý MongoDB)
+ LẦN 2: cài cluster
+ cluster-values.yaml + chart percona/psmdb-db ──helm install──► 1 object kind: PerconaServerMongoDB, tên "mongo"
+                                                                   (chỉ là bản mô tả: size 3, image, 3Gi longhorn-db...)
+                                                                          │ operator thấy object mới (watch API server)
+                                                                          ▼
+                                       StatefulSet mongo-rs0 → pod mongo-rs0-0/1/2 → PVC, Service, Secret, TLS, rs.initiate()
+```
+
+- **"Operator này là của Mongo" nằm ở đâu?** Không nằm trong `operator-values.yaml` (file đó chỉ chỉnh vài tuỳ chọn).
+  Nó nằm ở **chart** mình chọn (`percona/psmdb-operator`): chart đó có sẵn template Deployment với
+  `image: percona/percona-server-mongodb-operator`. Xem: `helm get manifest psmdb-operator -n mongodb | grep image:`.
+- **Operator tìm việc thế nào?** Nó hỏi API server: "có object `PerconaServerMongoDB` nào trong namespace của tôi không?"
+  (`watchAllNamespaces: false` → chỉ namespace `mongodb`). Có object mới / object bị sửa → nó tạo/sửa StatefulSet, pod...
+  cho khớp mô tả. Pod bị xoá → nó tạo lại. Vòng lặp này gọi là **reconcile**, chạy mãi.
+- **Hai file values liên quan nhau ra sao?** Không file nào nhắc tới file kia. Chúng nối với nhau qua **kind**: chart
+  cluster tạo object `kind: PerconaServerMongoDB`, và operator là chương trình duy nhất theo dõi kind đó.
+  Cài cluster mà chưa có operator → lỗi `no matches for kind "PerconaServerMongoDB"` (K8s chưa biết loại này);
+  có CRD mà operator chết → object nằm im, không ai tạo pod.
+- **Postgres giống hệt:** `cnpg/cloudnative-pg` (operator, theo dõi `kind: Cluster` của `postgresql.cnpg.io`)
+  + `cnpg/cluster` (tạo object `Cluster` tên `pg`). Khác ở chỗ CNPG tự tạo pod, không qua StatefulSet.
+
+Tự xem từng lớp:
+```bash
+kubectl get crd | grep -E 'cnpg|psmdb'                 # các loại object operator đã thêm
+kubectl -n mongodb get psmdb mongo -o yaml | less       # object mô tả (Helm tạo) + status (operator ghi vào)
+kubectl -n mongodb get sts mongo-rs0 -o yaml | grep -A3 ownerReferences   # sts này "thuộc về" object mongo
+kubectl -n mongodb logs deploy/psmdb-operator --tail=20 # operator đang reconcile gì
+```
+
 ```
               app ──► Service pg-rw ──► primary (đọc + ghi)
                                             │ streaming replication (WAL)
@@ -614,6 +655,15 @@ aws ec2 describe-instances --instance-ids $ID --query "Reservations[0].Instances
 aws ec2 start-instances --instance-ids $ID
 kubectl -n mongodb get psmdb mongo -w       # ready, member cũ tự chép bù và làm SECONDARY
 ```
+`kubectl exec` báo `error dialing backend ... :10250, code 502: 502 Bad Gateway` nghĩa là **pod client nằm trên node vừa tắt**.
+`exec` đi qua kubelet của node chạy pod, mà kubelet đã chết. Pod đơn lẻ không được dời đi, nên tạo lại nó ở node còn sống
+(cũng áp dụng cho `psql-client` ở 10f):
+```bash
+kubectl -n mongodb delete pod mongo-client --force --grace-period=0   # chỉ với pod KHÔNG giữ dữ liệu
+kubectl apply -f mongo-client.yaml && kubectl -n mongodb wait pod/mongo-client --for=condition=Ready --timeout=120s
+```
+Muốn tránh thì trước khi tắt, xem `kubectl -n mongodb get pod -o wide` và chọn node không có `mongo-client`.
+
 Kết quả khi chạy thử: AWS ghi tắt máy lúc 08:27:31, MongoDB bầu primary mới lúc 08:27:32.
 Nhanh hơn Postgres (~90 giây) vì các member tự bầu, không phải chờ Kubernetes đánh dấu node `NotReady`.
 Bài này tắt cùng node với một instance Postgres: sau đó kiểm tra `kubectl -n databases get cluster pg` (xem 10h).
