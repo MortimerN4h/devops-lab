@@ -399,6 +399,11 @@ Mỗi database cài bằng **2 lần `helm install`**, mỗi lần một chart. 
                                        StatefulSet mongo-rs0 → pod mongo-rs0-0/1/2 → PVC, Service, Secret, TLS, rs.initiate()
 ```
 
+- **CRD do ai tạo?** Chart operator, không phải mình. Percona để file `crds/crd.yaml` (~32.000 dòng, sinh tự động từ
+  code Go của operator) trong thư mục đặc biệt `crds/` của chart: Helm apply thư mục này **trước** các template, chỉ ở
+  lần `install` đầu, và **không** quản lý nó (không có trong `helm get manifest`, `helm upgrade` không sửa,
+  `helm uninstall` không xoá). CNPG thì để CRD trong `templates/` (bật/tắt bằng `crds.create`), nên Helm quản lý như
+  mọi object khác. Xem chart: `helm pull percona/psmdb-operator --version 1.23.2 --untar`; xem CRD: `kubectl explain psmdb.spec.replsets`.
 - **"Operator này là của Mongo" nằm ở đâu?** Không nằm trong `operator-values.yaml` (file đó chỉ chỉnh vài tuỳ chọn).
   Nó nằm ở **chart** mình chọn (`percona/psmdb-operator`): chart đó có sẵn template Deployment với
   `image: percona/percona-server-mongodb-operator`. Xem: `helm get manifest psmdb-operator -n mongodb | grep image:`.
@@ -675,3 +680,71 @@ kubectl -n mongodb delete pvc --all         # chart KHÔNG xoá PVC (an toàn d�
 helm uninstall psmdb-operator -n mongodb; kubectl delete ns mongodb
 kubectl get crd -o name | grep psmdb.percona.com | xargs kubectl delete
 ```
+
+## 12. So sánh CloudNativePG và Percona: ai tạo pod, ai bầu primary
+
+Hai câu hỏi **riêng biệt**, dễ bị gộp làm một: (A) ai tạo pod, (B) primary chết thì ai quyết định ai lên thay.
+
+| | CNPG (Postgres) | Percona (Mongo) |
+|---|---|---|
+| (A) Tạo pod | Operator tạo thẳng pod `pg-1..3` + PVC, **không StatefulSet** | Operator → StatefulSet `mongo-rs0` → pod `mongo-rs0-0..2` |
+| (B) Bầu primary | **Operator** chọn replica mới nhất, promote, đổi Service `pg-rw` | **Các `mongod` tự bầu** nhau (đa số phiếu, không cần K8s) |
+| Operator chết | Không failover được tới khi operator sống lại | Vẫn failover bình thường |
+| App tìm primary | Qua Service `pg-rw` | Driver tự hỏi các member (`replicaSet=rs0` trong URI) |
+| Xem trạng thái | `kubectl cnpg status pg -n databases` | `rs.status()` trong mongosh |
+
+```bash
+kubectl get sts -A                                    # có mongo-rs0, KHÔNG có pg
+kubectl -n databases get pod pg-1 -o jsonpath='{.metadata.ownerReferences[0].kind}'; echo        # Cluster
+kubectl -n mongodb get pod mongo-rs0-0 -o jsonpath='{.metadata.ownerReferences[0].kind}'; echo   # StatefulSet
+```
+
+### (A) Vì sao CNPG không dùng StatefulSet
+
+StatefulSet coi các pod **ngang hàng**, chỉ biết số thứ tự 0, 1, 2, không biết pod nào là primary:
+
+| Việc | StatefulSet | CNPG tự làm |
+|---|---|---|
+| Cập nhật image/cấu hình | Restart theo số **từ cao xuống thấp**; primary là pod số cao nhất thì bị restart **đầu tiên** | Replica trước, rồi **switchover**, primary cũ sau cùng |
+| Bớt 1 instance | Chỉ xoá được pod số lớn nhất | Xoá đúng instance hỏng |
+| Dựng lại instance hỏng (10h) | Pod mới gắn lại **PVC cũ đã hỏng** cùng tên → lỗi lặp lại | Xoá pod + PVC đúng instance đó, chép lại từ primary (`kubectl cnpg destroy`) |
+| Tăng dung lượng đĩa | `volumeClaimTemplates` không sửa được, phải tạo lại StatefulSet | Sửa `storage.size`, operator mở rộng từng PVC |
+
+Percona gặp vấn đề hàng 1 nhưng giải cách khác: `updateStrategy: SmartUpdate` đặt StatefulSet ở chế độ **`OnDelete`**
+(StatefulSet không tự restart pod), rồi **operator tự xoá từng pod**: secondary trước, primary sau cùng
+(trước đó bảo primary nhường vai). Vì vậy ở 11 phải xoá tay `mongo-rs0-2` sau khi đổi CPU request.
+Tóm lại: CNPG **bỏ** StatefulSet; Percona **giữ** StatefulSet nhưng giành quyền restart về operator.
+
+### (B) Bầu primary: Mongo có sẵn, Postgres thì không
+
+- **MongoDB**: bầu chọn nằm trong chính `mongod`. Các member gửi heartbeat cho nhau mỗi 2 s; primary im lặng ~10 s thì
+  các member còn lại bỏ phiếu, bên được **đa số** (2/3) lên primary. Chạy trên 3 VM thường cũng tự failover như vậy.
+- **PostgreSQL**: replica chỉ chép WAL từ primary. Primary chết thì replica **đứng chờ mãi**, không tự lên.
+  Phải có một thành phần bên ngoài quyết định. Với CNPG, đó là operator + "instance manager" (tiến trình chính trong mỗi pod).
+
+**Patroni** là công cụ phổ biến nhất (Python, của Zalando) thêm khả năng tự bầu cho Postgres ngoài Kubernetes
+hoặc trong các operator khác. Mỗi máy chạy Patroni cạnh Postgres; tất cả dùng chung một kho (etcd, Consul, hoặc K8s API)
+để giành **"chìa khoá leader" có hạn dùng**:
+
+```
+            etcd / Consul / K8s API
+            ┌──────────────────────────┐
+            │ leader = node1 (TTL 30s) │
+            └──────────────────────────┘
+               ▲ gia hạn mỗi 10s      ▲ đọc: ai đang giữ?
+   node1: Patroni + Postgres     node2, node3: Patroni + Postgres (replica)
+          (PRIMARY)
+```
+1. Giữ chìa khoá = primary, phải gia hạn đều.
+2. Primary chết → không ai gia hạn → chìa khoá hết hạn.
+3. Các replica tranh chìa khoá, node có dữ liệu **mới nhất** thắng và tự promote.
+4. Kho chỉ cho **một** node giữ chìa khoá → không bao giờ có 2 primary cùng lúc (**split-brain**).
+
+| Cách chạy Postgres HA trên K8s | Ai bầu primary |
+|---|---|
+| Zalando Postgres Operator, Crunchy PGO | Patroni trong mỗi pod (thường kèm StatefulSet) |
+| Bitnami `postgresql-ha` | repmgr (tương tự Patroni) + Pgpool |
+| **CloudNativePG** (bài này) | Operator + instance manager, dùng Kubernetes API làm nguồn sự thật, **không Patroni** |
+
+Điểm chung của mọi cách: quyết định primary dựa trên **đa số** hoặc **một khoá duy nhất**, để một node bị cô lập
+không tự xưng primary. Đó cũng là lý do database HA cần **3** member chứ không phải 2.
