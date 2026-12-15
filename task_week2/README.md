@@ -748,3 +748,140 @@ hoặc trong các operator khác. Mỗi máy chạy Patroni cạnh Postgres; t�
 
 Điểm chung của mọi cách: quyết định primary dựa trên **đa số** hoặc **một khoá duy nhất**, để một node bị cô lập
 không tự xưng primary. Đó cũng là lý do database HA cần **3** member chứ không phải 2.
+
+## 13. Odoo trên cluster (dùng PostgreSQL `pg` có sẵn)
+
+**Odoo** là phần mềm ERP mã nguồn mở: bán hàng, kho, mua hàng, kế toán, nhân sự, website... mỗi chức năng là một
+**module** cài thêm từ giao diện. Về mặt kỹ thuật Odoo là **một web app viết bằng Python**, nhưng khác app tuần 1:
+
+| | App tuần 1 | Odoo |
+|---|---|---|
+| Frontend | Container riêng (React/Angular + nginx) | **Nằm chung** trong tiến trình Odoo: server Python trả cả HTML/JS lẫn dữ liệu |
+| Backend | Mình tự viết | Có sẵn, mình **không viết code**, chỉ cấu hình (`odoo.conf`) và chọn module |
+| Database | Mỗi app 1 container DB | **Chỉ PostgreSQL**; Odoo tự tạo bảng khi cài module |
+| File đính kèm | Không có | **filestore** trên đĩa (ảnh sản phẩm, PDF...), DB chỉ lưu đường dẫn → cần PVC |
+
+```
+trình duyệt ──port-forward──► Service odoo :8069 ──► pod Odoo (image chính thức odoo:20.0)
+                                                      ├─ /var/lib/odoo (filestore) → PVC Longhorn (3 bản sao)
+                                                      └─ SQL → Service pg-rw → primary của cluster pg
+```
+
+Việc của DevOps ở đây giống deploy bất kỳ web app có sẵn nào: chọn image, cấu hình, cấp DB + volume + Secret,
+khởi tạo lần đầu, cho truy cập, và kiểm tra nó sống sót khi pod/node/DB gặp sự cố.
+
+Kế hoạch: 13a kiểm tra cluster · 13b user + database `odoo` trong cluster `pg` · 13c tự viết Helm chart ·
+13d cài, khởi tạo DB, dùng thử · 13e thử HA · 13f (tuỳ chọn) chạy 2 replica.
+
+### 13a. Kiểm tra cluster trước khi thêm app
+
+Sau khi bật lại 3 node (`aws ec2 start-instances`), xác nhận mọi thứ đã lên và còn đủ tài nguyên cho Odoo.
+
+```bash
+kubectl get nodes                                        # 3 node Ready
+kubectl get pods -A | grep -vE 'Running|Completed'       # chỉ còn dòng tiêu đề = không pod nào lỗi
+kubectl get cluster -n databases                         # pg: "Cluster in healthy state", 3/3
+kubectl get psmdb -n mongodb                             # mongo: ready
+kubectl -n longhorn-system get volumes.longhorn.io       # mọi volume attached + healthy
+```
+
+**Còn bao nhiêu chỗ?** Nhớ lại bài học ở mục 11: scheduler xếp pod theo **request**, không theo mức dùng thật.
+```bash
+kubectl describe nodes | grep -E '^Name:|^  cpu  |^  memory  '   # cột 1 = tổng request, cột 2 = tổng limit
+kubectl top nodes                                                 # mức dùng THẬT (metrics-server)
+```
+Kết quả khi chạy thử (mỗi node allocatable 2 CPU, ~7.6 Gi RAM):
+
+| Node | CPU request | RAM request | CPU dùng thật | Còn trống (request) |
+|---|---|---|---|---|
+| rke2-master | 1865m (93%) | 3.3 Gi | 269m | ~135m CPU → **không đặt Odoo ở đây** |
+| rke2-worker | 1000m (50%) | 1.3 Gi | 142m | ~1 CPU, ~6 Gi |
+| rke2-worker-2 | 1000m (50%) | 1.3 Gi | 123m | ~1 CPU, ~6 Gi |
+
+Odoo sẽ xin khoảng **250m CPU / 1 Gi RAM** (limit 1 CPU / 2 Gi): vừa với mỗi worker, còn chỗ cho Fineract sau này.
+
+```bash
+kubectl get sc             # longhorn (default, 3 bản sao) → dùng cho filestore Odoo
+                           # longhorn-db (1 bản sao) → chỉ cho database tự nhân bản, KHÔNG dùng cho filestore
+kubectl get ingressclass   # traefik có sẵn trong RKE2 (dùng sau nếu cần Ingress)
+```
+Vì sao filestore dùng `longhorn` 3 bản sao: Odoo chỉ có **một** bản filestore. Nếu mất volume thì mất file đính kèm,
+không có member nào khác giữ bản sao như Postgres/Mongo.
+
+### 13b. User + database `odoo` trong cluster `pg`
+
+Nhiều app **dùng chung một cluster Postgres** (đỡ tốn 3 pod + 3 volume cho mỗi app), nhưng mỗi app có **user và database
+riêng**: Odoo không đọc được dữ liệu của Fineract và ngược lại. Không vào `psql` gõ `CREATE USER` bằng tay: khai báo trong
+[`postgres/cluster-values.yaml`](postgres/cluster-values.yaml) để operator tạo và **giữ đúng như khai báo** (giống mọi thứ khác
+trong Kubernetes):
+
+| Khai báo trong values | Chart tạo ra | Operator làm |
+|---|---|---|
+| `cluster.roles: [odoo]` | Khối `spec.managed.roles` trong object `Cluster` `pg` | `CREATE ROLE odoo LOGIN ...`, đặt mật khẩu lấy từ Secret `odoo-db` |
+| `databases: [odoo]` | Object riêng `kind: Database`, tên `pg-odoo` | `CREATE DATABASE odoo OWNER odoo` trên primary |
+
+Vài lựa chọn trong file (xem comment từng dòng):
+- `createdb: false`: Odoo chỉ được dùng database đã cấp, không tự tạo database khác (ở 13c sẽ tắt luôn trang quản lý DB của Odoo).
+- `connectionLimit: 40`: cluster chỉ có `max_connections` 100 cho mọi app. Odoo mặc định mở tới 64 kết nối mỗi tiến trình,
+  nên giới hạn ở phía DB để một app không chiếm hết.
+- `databaseReclaimPolicy: retain`: xoá khai báo (hoặc `helm uninstall`) thì object `Database` mất nhưng **dữ liệu vẫn còn**.
+
+**1. Namespace + Secret mật khẩu.** Secret không đọc được từ namespace khác, nên tạo **cùng một mật khẩu** ở 2 nơi:
+`databases` (cho operator đặt mật khẩu) và `odoo` (cho Odoo đăng nhập). Mật khẩu chỉ nằm trong biến shell, không in ra.
+```bash
+kubectl create namespace odoo
+PW=$(openssl rand -hex 16)
+for NS in databases odoo; do
+  kubectl -n $NS create secret generic odoo-db --type=kubernetes.io/basic-auth \
+    --from-literal=username=odoo --from-literal=password="$PW"
+done
+unset PW                                                   # xoá biến khỏi shell
+kubectl -n databases label secret odoo-db cnpg.io/reload=true   # đổi mật khẩu trong Secret sau này → operator tự cập nhật
+kubectl get secret odoo-db -n databases; kubectl get secret odoo-db -n odoo   # chỉ xem tên + số key, không xem nội dung
+```
+- `--type=kubernetes.io/basic-auth`: loại Secret chuẩn cho cặp `username` + `password`; CNPG yêu cầu đúng 2 key này.
+- `for NS in databases odoo; do ... done`: vòng lặp shell, chạy lệnh 2 lần với `$NS` lần lượt là `databases`, `odoo`.
+
+**2. Xem trước thay đổi, rồi upgrade.** `helm upgrade` trên cluster database đang chạy thì nên biết trước nó sẽ đổi gì:
+```bash
+cd ~/devops-tma/task_week2/postgres
+helm get manifest pg -n databases > /tmp/pg-old.yaml                 # YAML đang chạy
+helm template pg cnpg/cluster --version 0.9.0 -n databases -f cluster-values.yaml > /tmp/pg-new.yaml   # YAML sắp gửi
+diff /tmp/pg-old.yaml /tmp/pg-new.yaml                               # dòng ">" = thêm mới
+```
+Phải chỉ thấy: khối `managed: roles:` trong `Cluster` và một object `kind: Database` (`pg-odoo`). Ngoài ra có thể thấy job
+`pg-ping-test` (đó là `helm test`, không được cài). **Không có gì đổi ở pod/storage → không instance nào restart.**
+```bash
+helm upgrade pg cnpg/cluster --version 0.9.0 -n databases -f cluster-values.yaml
+helm history pg -n databases          # revision 2 = lần upgrade này (helm rollback pg 1 để quay lại)
+```
+
+**3. Kiểm tra.**
+```bash
+kubectl -n databases get database                      # pg-odoo  CLUSTER pg  APPLIED true
+kubectl cnpg status pg -n databases | grep -i -A4 role   # phần trạng thái các role do operator quản lý
+kubectl cnpg psql pg -n databases -- -c '\du odoo'     # role odoo: thuộc tính (connection limit 40)
+kubectl cnpg psql pg -n databases -- -c '\l odoo'      # database odoo, owner odoo, UTF8
+```
+`kubectl cnpg psql` mở `psql` **trên pod primary** bằng user `postgres` qua socket nội bộ (không cần mật khẩu, chỉ ai có
+quyền `kubectl exec` mới dùng được). Phần sau `--` là tham số chuyển thẳng cho `psql`.
+
+**4. Đăng nhập thử như Odoo sẽ làm**: từ namespace `odoo`, qua DNS đầy đủ của Service, bằng mật khẩu trong Secret:
+```bash
+kubectl -n odoo run pgcheck --rm -i --restart=Never --image=ghcr.io/cloudnative-pg/postgresql:17 \
+  --env=PGPASSWORD="$(kubectl -n odoo get secret odoo-db -o jsonpath='{.data.password}' | base64 -d)" \
+  -- psql -h pg-rw.databases.svc.cluster.local -U odoo -d odoo -c 'select current_user, current_database(), pg_is_in_recovery()'
+#  current_user | current_database | pg_is_in_recovery
+#  odoo         | odoo             | f         ← f = đang nói chuyện với primary
+```
+- `kubectl run ... --rm -i --restart=Never`: tạo một pod tạm, chạy lệnh, in kết quả, xong thì **tự xoá** pod.
+- `$(kubectl get secret ... | base64 -d)`: Secret lưu dạng base64, giải mã rồi đưa thẳng vào biến môi trường của pod,
+  không hiện ra màn hình.
+- `pg-rw.databases.svc.cluster.local`: `<service>.<namespace>.svc.cluster.local`. Khác namespace thì **phải** ghi
+  `.databases`, chỉ `pg-rw` sẽ không tìm thấy.
+- Thử `-d app -c 'select * from notes'` (bảng của mục 10): `permission denied for table notes`. Lưu ý: Postgres mặc định
+  cho mọi user quyền **kết nối** vào mọi database (quyền `CONNECT` của `PUBLIC`), chỉ là không đọc được bảng của người khác.
+  Muốn chặn hẳn: `REVOKE CONNECT ON DATABASE app FROM PUBLIC;` (làm sau, khi có nhiều app).
+
+**Gỡ** (khi không dùng Odoo nữa): đặt `ensure: absent` cho database rồi cho role, `helm upgrade`, sau đó mới xoá 2 khối khai báo;
+`kubectl -n databases delete secret odoo-db; kubectl -n odoo delete secret odoo-db`.

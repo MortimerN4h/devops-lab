@@ -35,8 +35,33 @@ cluster:
   initdb:
     database: app             # default: first database "app", owner "app"; password in Secret pg-app
     owner: app
+  # Extra login roles (users), one per application. The operator creates them and keeps them as written here
+  # (declarative role management: Cluster.spec.managed.roles). Added for Odoo in step 13b.
+  roles:
+    - name: odoo
+      ensure: present          # default; "absent" would drop the role
+      comment: Odoo application user
+      login: true              # can connect (a role without login is only a group)
+      superuser: false         # default
+      createdb: false          # default; Odoo gets ONE database made for it below, it may not create others
+      createrole: false        # default
+      inherit: true            # default
+      replication: false       # default
+      bypassrls: false         # default
+      connectionLimit: 40      # default -1 (no limit); keeps Odoo from using all 100 max_connections
+      passwordSecret:
+        name: odoo-db          # Secret in THIS namespace (databases), keys username + password, created by hand
   monitoring:
     enabled: false            # default: no Prometheus Operator in this cluster
+
+# Databases managed by the operator (one CloudNativePG "Database" object each, named pg-<name>). Added in step 13b.
+databases:
+  - name: odoo
+    owner: odoo                    # the role above; must exist first (the operator retries until it does)
+    ensure: present                # default
+    encoding: UTF8                 # default; Odoo requires UTF8
+    template: template1            # default
+    databaseReclaimPolicy: retain  # default: removing this entry (or helm uninstall) keeps the data in Postgres
 
 backups:
   enabled: false              # default; backups to S3 come later
