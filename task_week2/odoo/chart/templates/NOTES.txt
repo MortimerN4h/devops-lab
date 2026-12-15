@@ -1,0 +1,8 @@
+Odoo {{ .Chart.AppVersion }} installed as release "{{ .Release.Name }}" in namespace "{{ .Release.Namespace }}".
+
+First start installs the "base" module (init container init-db, 1-3 minutes). Follow it with:
+  kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "odoo.fullname" . }} -c init-db -f
+
+Open the web UI (from the bastion, then forward port 18069 in the IDE):
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "odoo.fullname" . }} 18069:{{ .Values.service.port }}
+  -> http://localhost:18069  (login: admin / admin -> change it right away)

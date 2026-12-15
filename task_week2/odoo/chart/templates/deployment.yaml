@@ -1,0 +1,136 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "odoo.fullname" . }}
+  labels:
+    {{- include "odoo.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  strategy:
+    type: Recreate          # default RollingUpdate starts the new pod BEFORE stopping the old one; with a
+                            # ReadWriteOnce volume the new pod may wait forever for a volume the old pod holds
+  selector:
+    matchLabels:
+      {{- include "odoo.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "odoo.selectorLabels" . | nindent 8 }}
+      annotations:
+        # Hash of the rendered ConfigMap: change odoo.conf -> hash changes -> pod template changes -> new pod.
+        # Without it, "helm upgrade" would update the ConfigMap but the running pod would keep the old config.
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      securityContext:
+        runAsNonRoot: true             # refuse to start if the image would run as root
+        runAsUser: 100                 # user "odoo" in the official image (checked with: id)
+        runAsGroup: 101                # group "odoo"
+        fsGroup: 101                   # files on the volumes get group 101, so user odoo can write the filestore
+        fsGroupChangePolicy: OnRootMismatch   # default "Always" re-chowns every file at each start (slow when big)
+      {{- if .Values.avoidControlPlane }}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: node-role.kubernetes.io/control-plane   # label RKE2 puts on the master
+                    operator: DoesNotExist                       # = only nodes WITHOUT that label (the workers)
+      {{- end }}
+      initContainers:
+        # 1) Build the real odoo.conf: ConfigMap content + admin_passwd from the Secret (Odoo reads that option
+        #    only from the file). Written to an emptyDir that the other containers mount at /etc/odoo.
+        - name: config
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - sh
+            - -c
+            - |
+              cp /config/odoo.conf /etc/odoo/odoo.conf
+              printf 'admin_passwd = %s\n' "$ADMIN_PASSWD" >> /etc/odoo/odoo.conf
+              echo "odoo.conf ready"
+          env:
+            - name: ADMIN_PASSWD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.adminSecret }}
+                  key: password
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: etc-odoo
+              mountPath: /etc/odoo
+        # 2) First start only: the database from 13b is empty -> install module "base" (creates ~1000 tables).
+        #    Later starts see the table ir_module_module and skip. Runs before Odoo, in the same pod, so it can use
+        #    the ReadWriteOnce filestore volume too (a separate Job pod could land on another node and not mount it).
+        - name: init-db
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - sh
+            - -c
+            - |
+              if [ "$(psql -tAc "select to_regclass('public.ir_module_module') is not null")" = "t" ]; then
+                echo "database $PGDATABASE already initialized, skipping"
+              else
+                echo "database $PGDATABASE is empty: installing module base (1-3 minutes)"
+                exec odoo -i base --stop-after-init --no-http
+              fi
+          env:
+            {{- include "odoo.dbEnv" . | nindent 12 }}
+          volumeMounts:
+            - name: etc-odoo
+              mountPath: /etc/odoo
+            - name: data
+              mountPath: /var/lib/odoo
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      containers:
+        - name: odoo
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # no command/args: the image runs /entrypoint.sh odoo -> waits for Postgres, then starts Odoo
+          env:
+            {{- include "odoo.dbEnv" . | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.service.port }}
+              protocol: TCP
+          startupProbe:                # liveness/readiness wait until this succeeds once
+            httpGet:
+              path: /web/health
+              port: http
+            periodSeconds: {{ .Values.probes.startup.periodSeconds }}
+            failureThreshold: {{ .Values.probes.startup.failureThreshold }}
+          readinessProbe:
+            httpGet:
+              path: /web/health
+              port: http
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+            timeoutSeconds: 5          # default 1 s is short for Python under load
+          livenessProbe:
+            httpGet:
+              path: /web/health
+              port: http
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+            timeoutSeconds: 5
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: etc-odoo
+              mountPath: /etc/odoo     # hides the image's own /etc/odoo; ODOO_RC=/etc/odoo/odoo.conf (image default)
+              readOnly: true
+            - name: data
+              mountPath: /var/lib/odoo
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "odoo.fullname" . }}-config
+        - name: etc-odoo
+          emptyDir: {}                 # lives as long as the pod; holds the generated odoo.conf (with the password)
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "odoo.fullname" . }}-data

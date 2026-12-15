@@ -1,0 +1,63 @@
+# Default values of our Odoo chart. Templates read them as {{ .Values.<key> }}.
+# Override at install time with -f my-values.yaml or --set key=value; print the final result with:
+#   helm get values odoo -n odoo --all
+
+replicaCount: 1              # 1 pod: the filestore volume is ReadWriteOnce (2 replicas need RWX, step 13f)
+
+image:
+  repository: odoo           # official image on Docker Hub (built by Odoo from github.com/odoo/docker)
+  tag: "20.0-20261203"        # pinned nightly build; plain "20.0" would move to a new build on every pull
+  pullPolicy: IfNotPresent    # default for a pinned tag: pull only if the node does not have it yet
+
+# Connection to PostgreSQL. Odoo 20 reads the standard PG* environment variables by itself.
+database:
+  host: pg-rw.databases.svc.cluster.local   # Service of the CNPG primary, in ANOTHER namespace (step 13b)
+  port: 5432                                # Postgres default
+  name: odoo                                # the database created declaratively in step 13b
+  existingSecret: odoo-db                   # Secret in the odoo namespace, keys username + password (step 13b)
+  maxConnections: 16                        # Odoo default db_maxconn is 64; the role is limited to 40 (13b)
+
+# Master password of Odoo (admin_passwd). Only read from the config file, never from the command line or env,
+# so an init container appends it to odoo.conf at start. Secret created by hand in step 13d.
+adminSecret: odoo-admin                     # key: password
+
+# Settings written into odoo.conf (templates/configmap.yaml). Values here = what we choose; comment = Odoo default.
+config:
+  listDb: false               # default true: the /web/database manager page could drop or download the whole DB
+  dbFilter: "^odoo$"          # default "" (all databases): serve only our database
+  proxyMode: false            # default false; set true later when an Ingress sits in front (trust X-Forwarded-*)
+  workers: 0                  # default 0 = one process with threads; >0 = prefork processes (needs port 8072, see 13f)
+  maxCronThreads: 1           # default 2: background jobs (emails, scheduled actions); 1 is enough for a lab
+  logLevel: info              # default
+
+persistence:
+  size: 5Gi                   # filestore: attachments, product images, generated PDFs, sessions
+  storageClass: longhorn      # 3 Longhorn replicas: this is the ONLY copy of the files (not longhorn-db, see 13a)
+  accessMode: ReadWriteOnce   # one node at a time; this is why the Deployment uses strategy Recreate
+
+service:
+  type: ClusterIP             # default: reachable only inside the cluster (we use kubectl port-forward)
+  port: 8069                  # Odoo HTTP port
+
+resources:
+  requests:
+    cpu: 250m                 # reservation the scheduler counts (13a: each worker has ~1 CPU free)
+    memory: 1Gi
+  limits:
+    cpu: "1"                  # throttled above 1 CPU, not killed
+    memory: 2Gi               # killed (OOMKilled) above 2 GiB
+
+# Probes on Odoo's built-in /web/health endpoint (answers {"status": "pass"} without touching the database).
+probes:
+  startup:                    # first start loads modules and builds assets: give it up to 30 x 10 s = 5 min
+    periodSeconds: 10
+    failureThreshold: 30
+  readiness:                  # not ready = removed from the Service endpoints, no traffic, NOT restarted
+    periodSeconds: 10
+    failureThreshold: 3
+  liveness:                   # dead = container restarted
+    periodSeconds: 20
+    failureThreshold: 3
+
+# Keep Odoo off the control-plane node: its CPU requests are almost full (13a) and it holds the only etcd.
+avoidControlPlane: true

@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "odoo.fullname" . }}
+  labels:
+    {{- include "odoo.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "odoo.selectorLabels" . | nindent 4 }}   # traffic goes to READY pods with these labels
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}   # port of the Service
+      targetPort: http                   # named port of the container (deployment.yaml)
+      protocol: TCP                      # default

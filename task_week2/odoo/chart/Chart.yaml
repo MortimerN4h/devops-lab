@@ -1,0 +1,7 @@
+# Our own small chart for Odoo (there is no official one). Helm reads this file to know what the chart is.
+apiVersion: v2              # chart format of Helm 3 and 4 (v1 = old Helm 2)
+name: odoo                  # chart name; helpers in templates/_helpers.tpl use it for object names
+description: Odoo Community on Kubernetes, using an existing PostgreSQL (CloudNativePG cluster "pg")
+type: application           # default; "library" = only helpers for other charts, installs nothing
+version: 0.1.0              # version of the CHART (the templates); bump it when templates change
+appVersion: "20.0"          # version of the APP inside; only a label, the real image tag is in values.yaml

@@ -885,3 +885,85 @@ kubectl -n odoo run pgcheck --rm -i --restart=Never --image=ghcr.io/cloudnative-
 
 **Gỡ** (khi không dùng Odoo nữa): đặt `ensure: absent` cho database rồi cho role, `helm upgrade`, sau đó mới xoá 2 khối khai báo;
 `kubectl -n databases delete secret odoo-db; kubectl -n odoo delete secret odoo-db`.
+
+> **Sự cố khi bật lại cluster (15/12).** Master được bật trước, 2 worker vẫn tắt suốt 2 giờ. Volume `longhorn-db` chỉ có
+> **1 bản sao**, nằm trên worker đang tắt → Longhorn đánh dấu `faulted`, pod database kẹt `Init:0/1`
+> (`AttachVolume.Attach failed ... volume is faulted`). Bật worker lên thì Longhorn **tự cứu** (auto-salvage) bản sao,
+> volume về `healthy`, pod chạy lại trên đúng node giữ dữ liệu; vài phút sau pg 3/3, mongo ready. Đây là cái giá của
+> 1 bản sao. **Bật/tắt cả 3 node cùng lúc.** Pod đơn lẻ không có controller (`psql-client`, `mongo-client`) bị xoá
+> theo node và không tự tạo lại → `kubectl apply` lại khi cần.
+
+### 13c. Tự viết Helm chart cho Odoo
+
+Odoo không có chart chính thức (chart Bitnami đã ngừng cập nhật image miễn phí). Mục 10-11 mình chỉ **dùng** chart
+của người khác; ở đây mình **viết** chart: một thư mục có cấu trúc cố định mà Helm hiểu.
+
+```
+odoo/chart/
+├── Chart.yaml             tên chart, version chart (0.1.0), version app (20.0)
+├── values.yaml            giá trị mặc định: image, DB, tài nguyên, probe... (đọc file này trước)
+└── templates/             mỗi file = 1 object Kubernetes, có chỗ trống {{ .Values... }}
+    ├── _helpers.tpl       đoạn mẫu dùng chung: tên, labels, biến PG* (file bắt đầu "_" không tạo object)
+    ├── configmap.yaml     odoo.conf (KHÔNG có mật khẩu)
+    ├── pvc.yaml           volume filestore 5Gi, StorageClass longhorn
+    ├── deployment.yaml    pod Odoo: 2 init container + container chính, probes, securityContext, affinity
+    ├── service.yaml       ClusterIP :8069
+    └── NOTES.txt          lời nhắn Helm in ra sau khi cài
+```
+
+**Cú pháp template cần biết** (Go template):
+
+| Viết | Nghĩa |
+|---|---|
+| `{{ .Values.image.tag }}` | Lấy giá trị từ `values.yaml` (hoặc `-f` / `--set` lúc cài) |
+| `{{ .Release.Name }}`, `{{ .Release.Namespace }}` | Tên release và namespace trong lệnh `helm install odoo ... -n odoo` |
+| `{{ .Chart.AppVersion }}` | Lấy từ `Chart.yaml` |
+| `{{ include "odoo.labels" . \| nindent 4 }}` | Chèn đoạn mẫu trong `_helpers.tpl`, thụt vào 4 dấu cách (YAML nhạy thụt lề) |
+| `{{- ... }}` | Dấu `-` xoá khoảng trắng/xuống dòng bên trái, để YAML không bị dòng trống |
+| `{{ if .Values.avoidControlPlane }} ... {{ end }}` | Chỉ sinh đoạn này khi giá trị là true |
+| `{{ ternary "True" "False" .Values.config.listDb }}` | Đổi `true/false` của YAML thành `True/False` mà Odoo hiểu |
+| `{{ toYaml .Values.resources \| nindent 12 }}` | Chép nguyên một khối từ values sang |
+
+**Thiết kế (mỗi lựa chọn có comment trong file):**
+
+```
+pod odoo (chỉ trên worker)
+ ├─ init 1 "config":  ConfigMap odoo.conf + admin_passwd (Secret odoo-admin) → emptyDir /etc/odoo/odoo.conf
+ ├─ init 2 "init-db": DB trống? → odoo -i base --stop-after-init   |   đã có bảng → bỏ qua
+ └─ odoo:             /entrypoint.sh → chờ Postgres → odoo :8069  (probes /web/health)
+       env PGHOST=pg-rw.databases..., PGUSER/PGPASSWORD ← Secret odoo-db (13b)
+       /var/lib/odoo ← PVC odoo-data (longhorn, 3 bản sao)
+```
+
+- **Mật khẩu không nằm trong chart.** DB: biến `PGUSER`/`PGPASSWORD` lấy từ Secret `odoo-db` (Odoo 20 tự đọc biến `PG*`).
+  Master password (`admin_passwd`) Odoo chỉ đọc từ file cấu hình, nên init container `config` ghép nó vào `odoo.conf`
+  trong một `emptyDir` (thư mục tạm, mất khi pod mất). ConfigMap chỉ giữ phần không bí mật.
+- **`list_db = False`, `dbfilter = ^odoo$`**: tắt trang `/web/database` (trang đó xoá/tải về được cả database),
+  chỉ phục vụ database `odoo`.
+- **`http_interface = 0.0.0.0`**: Odoo 20 mặc định chỉ nghe `127.0.0.1`, Service và probe sẽ không gọi vào được.
+- **Khởi tạo DB bằng init container, không dùng Job.** Lần cài `base` đầu tiên ghi cả vào filestore. Volume là
+  `ReadWriteOnce` (gắn vào 1 node một lúc): Job là pod khác, có thể rơi vào node khác và không gắn được volume.
+  Init container chạy **trong cùng pod**, trước Odoo; lần sau thấy bảng `ir_module_module` đã có thì bỏ qua.
+- **`strategy: Recreate`**: mặc định `RollingUpdate` tạo pod mới trước rồi mới xoá pod cũ; với volume RWO pod mới
+  có thể chờ volume mãi. `Recreate` xoá pod cũ trước (Odoo gián đoạn vài chục giây khi upgrade).
+- **Probes** trên `/web/health` (Odoo trả `{"status": "pass"}`, không chạm DB):
+  `startupProbe` cho tối đa 5 phút để khởi động; sau đó `readinessProbe` (lỗi → rút khỏi Service, không restart) và
+  `livenessProbe` (lỗi 3 lần → restart container). Probe không hỏi DB, nên Postgres đổi primary không làm Odoo bị restart.
+- **`securityContext`**: chạy user `odoo` (uid 100, gid 101, xem bằng `id` trong image), `fsGroup: 101` để user đó ghi
+  được vào volume.
+- **`nodeAffinity` `DoesNotExist` `node-role.kubernetes.io/control-plane`**: chỉ đặt lên worker (master gần hết CPU request,
+  và giữ etcd duy nhất).
+- **`checksum/config`**: hash của ConfigMap gắn vào pod. Sửa `odoo.conf` → hash đổi → `helm upgrade` tạo pod mới
+  (nếu không, pod cũ vẫn chạy cấu hình cũ).
+- **`helm.sh/resource-policy: keep`** trên PVC: `helm uninstall` không xoá file đính kèm.
+- Chưa có PodDisruptionBudget/topologySpreadConstraints: chỉ 1 pod nên chưa có gì để chia (13f).
+
+**Kiểm tra chart trước khi cài** (không thay đổi gì trên cluster):
+```bash
+cd ~/devops-tma/task_week2/odoo
+helm lint chart                                     # lỗi cú pháp/cấu trúc chart ("icon is recommended" = chỉ gợi ý)
+helm template odoo chart -n odoo | less             # YAML sẽ được tạo; tìm chỗ {{ }} đã được điền
+helm template odoo chart -n odoo | kubectl apply --dry-run=server -n odoo -f -
+#   API server kiểm tra từng object như thật (đúng schema, đúng kiểu) nhưng không lưu: "created (server dry run)"
+helm template odoo chart -n odoo --set config.workers=2 | grep workers   # thử ghi đè 1 giá trị
+```

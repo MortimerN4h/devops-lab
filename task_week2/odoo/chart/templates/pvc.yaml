@@ -1,0 +1,16 @@
+# Filestore volume. Not a volumeClaimTemplate: a Deployment shares ONE claim between its pods.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "odoo.fullname" . }}-data
+  labels:
+    {{- include "odoo.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep   # "helm uninstall" leaves this PVC (and the files) in place; delete by hand
+spec:
+  accessModes:
+    - {{ .Values.persistence.accessMode }}
+  storageClassName: {{ .Values.persistence.storageClass }}
+  resources:
+    requests:
+      storage: {{ .Values.persistence.size }}

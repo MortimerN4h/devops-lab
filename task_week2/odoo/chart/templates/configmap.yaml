@@ -1,0 +1,25 @@
+# odoo.conf WITHOUT secrets. The init container "config" copies it and appends admin_passwd from a Secret.
+# Database host/user/password are NOT here: they come from PG* environment variables (_helpers.tpl).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "odoo.fullname" . }}-config
+  labels:
+    {{- include "odoo.labels" . | nindent 4 }}
+data:
+  odoo.conf: |
+    [options]
+    ; extra modules (none yet); Odoo adds its own core addons path by itself
+    addons_path = /mnt/extra-addons
+    ; filestore + sessions, on the PVC
+    data_dir = /var/lib/odoo
+    ; Odoo 20 default is 127.0.0.1 = unreachable from the Service and the probes
+    http_interface = 0.0.0.0
+    http_port = {{ .Values.service.port }}
+    db_maxconn = {{ .Values.database.maxConnections }}
+    list_db = {{ ternary "True" "False" .Values.config.listDb }}
+    dbfilter = {{ .Values.config.dbFilter }}
+    proxy_mode = {{ ternary "True" "False" .Values.config.proxyMode }}
+    workers = {{ .Values.config.workers }}
+    max_cron_threads = {{ .Values.config.maxCronThreads }}
+    log_level = {{ .Values.config.logLevel }}
