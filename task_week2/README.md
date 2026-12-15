@@ -967,3 +967,76 @@ helm template odoo chart -n odoo | kubectl apply --dry-run=server -n odoo -f -
 #   API server kiểm tra từng object như thật (đúng schema, đúng kiểu) nhưng không lưu: "created (server dry run)"
 helm template odoo chart -n odoo --set config.workers=2 | grep workers   # thử ghi đè 1 giá trị
 ```
+
+### 13d. Cài Odoo, khởi tạo database, dùng thử
+
+**1. Secret master password** (`admin_passwd`, dùng cho các thao tác quản trị database của Odoo; trang đó đã bị tắt
+nhưng vẫn đặt mật khẩu mạnh thay vì mặc định `admin`):
+```bash
+kubectl -n odoo create secret generic odoo-admin --from-literal=password="$(openssl rand -hex 16)"
+kubectl -n odoo get secret        # odoo-admin (1 key), odoo-db (2 key, từ 13b)
+```
+
+**2. Cài chart** (chart nằm trong thư mục, không cần `helm repo add`):
+```bash
+cd ~/devops-tma/task_week2/odoo
+helm install odoo ./chart -n odoo     # "odoo" = tên release; ./chart = đường dẫn chart thay cho repo/chart
+helm list -n odoo                     # CHART odoo-0.1.0, APP VERSION 20.0
+```
+Helm in nội dung `NOTES.txt` sau khi cài. Theo dõi pod đi qua từng giai đoạn:
+```bash
+kubectl -n odoo get pods -o wide -w
+#  Init:0/2  → init "config" đang chạy (vài giây; lần đầu node phải kéo image ~ 600 MB)
+#  Init:1/2  → init "init-db" đang cài module base (1-3 phút)
+#  PodInitializing → Running 0/1 (startupProbe chờ Odoo lên) → Running 1/1
+kubectl -n odoo logs deploy/odoo -c init-db -f   # log cài base: "loading 1 modules...", "Modules loaded."
+kubectl -n odoo logs deploy/odoo -c odoo -f      # log Odoo: "HTTP service (werkzeug) running on 0.0.0.0:8069"
+```
+- `-c <tên container>`: pod có nhiều container (2 init + 1 chính) → phải chọn container muốn xem log.
+- Pod chạy trên `rke2-worker` hoặc `rke2-worker-2`, không bao giờ trên master (nodeAffinity).
+
+Nếu kẹt: `kubectl -n odoo describe pod -l app.kubernetes.io/name=odoo | sed -n '/Events:/,$p'`
+(`-l` = chọn pod theo label, không cần gõ tên pod có đuôi ngẫu nhiên).
+
+**3. Mở giao diện web.** Service là ClusterIP (chỉ trong cluster), nên mở đường hầm từ bastion:
+```bash
+kubectl -n odoo port-forward svc/odoo 18069:8069
+#  bastion:18069 → Service odoo:8069 → pod. Giữ terminal này mở; Ctrl+C để đóng.
+```
+IDE tự chuyển tiếp cổng 18069 về laptop (tab PORTS) → mở `http://localhost:18069`.
+Cổng 18069 thay vì 8069 để không trùng dịch vụ trên laptop (giống quy ước tuần 1).
+
+- Đăng nhập `admin` / `admin` (tài khoản do module base tạo) → **đổi mật khẩu ngay**:
+  ảnh đại diện góc phải → *My Preferences* (hoặc *My Profile*) → *Security* → *Change Password*.
+- Lần mở đầu tiên chậm vài giây: Odoo biên dịch CSS/JS (assets) rồi lưu vào database + filestore.
+
+**4. Cài module và nhập dữ liệu** (mỗi module = thêm bảng vào database + file vào filestore):
+- *Apps* → **Sales** → *Activate*; rồi **Inventory** → *Activate* (mỗi cái 30-90 giây).
+- *Sales* → *Products* → *New*: tạo 1-2 sản phẩm, **gắn ảnh** (ảnh nằm trong filestore trên PVC).
+- *Sales* → *New*: tạo báo giá (quotation) cho một khách hàng mới, *Confirm*; *Print* → tạo PDF.
+
+**5. Nhìn từ phía cluster**: dữ liệu nằm ở đâu.
+```bash
+# Database (13b): module đã cài, số bảng, số kết nối của Odoo (giới hạn: db_maxconn 16, role 40)
+kubectl cnpg psql pg -n databases -- -d odoo -c "select name from ir_module_module where state='installed' and application"
+kubectl cnpg psql pg -n databases -- -d odoo -c "select count(*) as tables from pg_tables where schemaname='public'"
+kubectl cnpg psql pg -n databases -- -c "select count(*) from pg_stat_activity where usename='odoo'"
+
+# Filestore trên PVC: ảnh, PDF, assets (thư mục con theo tên database)
+kubectl -n odoo exec deploy/odoo -c odoo -- du -sh /var/lib/odoo/filestore/odoo
+kubectl -n odoo get pvc odoo-data                  # Bound, 5Gi, longhorn
+kubectl -n longhorn-system get volumes.longhorn.io -o custom-columns=PVC:.status.kubernetesStatus.pvcName,NODE:.status.currentNodeID,ROBUST:.status.robustness | grep odoo
+#   gắn vào node đang chạy pod; healthy = đủ 3 bản sao
+
+# Release Helm
+helm status odoo -n odoo
+helm get values odoo -n odoo --all | less       # mọi giá trị đang dùng (values.yaml của chart)
+```
+- `select ... where application`: chỉ liệt kê module dạng "app" (Sales, Inventory...), không liệt kê ~100 module phụ.
+- `kubectl exec deploy/odoo`: vào pod của Deployment `odoo` mà không cần tên pod.
+
+**Gỡ** (giữ lại database và filestore để cài lại không mất dữ liệu):
+```bash
+helm uninstall odoo -n odoo                        # PVC odoo-data còn lại (resource-policy: keep)
+# xoá hẳn: kubectl -n odoo delete pvc odoo-data; xoá database/role xem cuối 13b
+```
