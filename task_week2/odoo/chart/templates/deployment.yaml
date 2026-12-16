@@ -27,6 +27,15 @@ spec:
         runAsGroup: 101                # group "odoo"
         fsGroup: 101                   # files on the volumes get group 101, so user odoo can write the filestore
         fsGroupChangePolicy: OnRootMismatch   # default "Always" re-chowns every file at each start (slow when big)
+      tolerations:                     # same keys Kubernetes adds by itself, but with OUR timeout
+        - key: node.kubernetes.io/not-ready      # kubelet reports the node not ready
+          operator: Exists
+          effect: NoExecute                      # NoExecute = evict pods already running there
+          tolerationSeconds: {{ .Values.nodeDownTolerationSeconds }}
+        - key: node.kubernetes.io/unreachable    # node stopped answering (stopped EC2 instance)
+          operator: Exists
+          effect: NoExecute
+          tolerationSeconds: {{ .Values.nodeDownTolerationSeconds }}
       {{- if .Values.avoidControlPlane }}
       affinity:
         nodeAffinity:

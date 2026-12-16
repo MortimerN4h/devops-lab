@@ -59,5 +59,10 @@ probes:
     periodSeconds: 20
     failureThreshold: 3
 
+# Seconds a pod stays assigned to a node that stopped answering (NotReady/unreachable) before Kubernetes evicts it
+# and the Deployment starts a replacement elsewhere. 300 = Kubernetes default, added to every pod automatically.
+# Step 13e measures the default, then tries a lower value.
+nodeDownTolerationSeconds: 300
+
 # Keep Odoo off the control-plane node: its CPU requests are almost full (13a) and it holds the only etcd.
 avoidControlPlane: true

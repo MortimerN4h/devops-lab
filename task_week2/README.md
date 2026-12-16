@@ -1040,3 +1040,120 @@ helm get values odoo -n odoo --all | less       # mọi giá trị đang dùng (
 helm uninstall odoo -n odoo                        # PVC odoo-data còn lại (resource-policy: keep)
 # xoá hẳn: kubectl -n odoo delete pvc odoo-data; xoá database/role xem cuối 13b
 ```
+
+### 13e. Thử HA: Odoo sống sót qua sự cố thế nào
+
+Ba bài, từ nhẹ đến nặng. Mỗi bài: ghi lại **thời gian gián đoạn**, **dữ liệu còn không** (sản phẩm + ảnh ở 13d),
+**pod có bị restart không**.
+
+**0. Chuẩn bị**
+
+Chart lên **0.2.0**: thêm `tolerations` với `nodeDownTolerationSeconds` (mặc định 300 = giống hệt Kubernetes tự thêm),
+để bài 4 chỉnh được thời gian pod chờ trên node chết.
+```bash
+cd ~/devops-tma/task_week2/odoo
+helm upgrade odoo ./chart -n odoo --dry-run | grep -A3 tolerations   # xem trước
+helm upgrade odoo ./chart -n odoo
+kubectl -n odoo get pods -w          # pod cũ Terminating HẾT rồi pod mới mới tạo = strategy Recreate (13c)
+helm history odoo -n odoo            # revision 2, chart odoo-0.2.0
+```
+Pod bị tạo lại vì **pod template** của Deployment đổi (thêm `tolerations`). Upgrade chart nào đổi template cũng vậy.
+
+**Pod theo dõi** (đặt trên master, vì master không bao giờ bị tắt trong các bài này): cứ 2 giây gọi Odoo qua Service
+từ bên trong cluster và in mã HTTP.
+```bash
+kubectl apply -f watcher.yaml        # file odoo/watcher.yaml (đang đứng trong thư mục odoo/)
+kubectl -n odoo get pod watcher      # Running
+kubectl -n odoo logs -f watcher      # để chạy ở 1 terminal riêng suốt 13e
+```
+
+| Mã | Nghĩa |
+|---|---|
+| `health+db=200 login=200` | Odoo sống, kết nối được Postgres, trang đăng nhập (đọc DB `odoo`) hiện bình thường |
+| `000` | Không ai trả lời: không có pod nào **Ready** sau Service (pod chết, đang khởi động) |
+| `500` | Odoo sống nhưng lỗi khi nói chuyện với database |
+
+- `nodeName: rke2-master` trong [`watcher.yaml`](odoo/watcher.yaml): đặt thẳng pod lên node đó (bỏ qua scheduler).
+  Viết thành file thay vì `kubectl run` nhiều dòng: dán lệnh nhiều dòng vào terminal dễ hỏng dấu nháy.
+- `?db_server_status=1`: tham số của `/web/health` (Odoo 20) bắt Odoo thử kết nối Postgres; probe của chart thì **không** dùng
+  tham số này (xem bài 2).
+- Vì sao không dùng port-forward để đo: `port-forward svc/odoo` thật ra nối vào **một pod cụ thể**. Pod đó chết là
+  đường hầm đứt (`lost connection to pod`), phải chạy lại lệnh. Sau mỗi bài, chạy lại port-forward để xem web.
+
+**Bài 1. Xoá pod Odoo**
+```bash
+kubectl -n odoo delete pod -l app.kubernetes.io/name=odoo
+kubectl -n odoo get pods -o wide -w
+kubectl -n odoo logs deploy/odoo -c init-db          # "database odoo already initialized, skipping"
+```
+ReplicaSet thấy thiếu pod → tạo pod mới (có thể sang worker kia; Longhorn gắn volume theo). Watcher: `000` khoảng
+30-60 giây (init + startupProbe) rồi `200`. Web: sản phẩm, ảnh, báo giá còn đủ.
+
+**Bài 2. Đổi primary Postgres trong lúc Odoo đang chạy**
+```bash
+kubectl get cluster pg -n databases                  # cột PRIMARY
+kubectl get pods -n databases -o wide                # chọn một instance KHÁC primary
+kubectl cnpg promote pg pg-1 -n databases            # thay pg-1 bằng instance đã chọn
+kubectl -n odoo get pods                             # RESTARTS vẫn 0
+```
+Service `pg-rw` chuyển sang primary mới; kết nối cũ của Odoo tới primary cũ bị cắt. Mong đợi: watcher vài lần `500`
+(Odoo vứt kết nối hỏng, mở kết nối mới) rồi `200`, **Odoo không bị restart**.
+Đây là lý do probe không kiểm tra DB: restart Odoo không sửa được lỗi của Postgres; nếu liveness hỏi DB, mỗi lần
+Postgres đổi primary Kubernetes sẽ restart Odoo vô ích (và nếu nhiều app cùng làm vậy, cả hệ thống khởi động lại dây chuyền).
+
+**Bài 3. Tắt node đang chạy Odoo**
+```bash
+NODE=$(kubectl -n odoo get pod -l app.kubernetes.io/name=odoo -o jsonpath='{.items[0].spec.nodeName}'); echo $NODE
+kubectl get pods -n databases -o wide | grep $NODE   # có instance Postgres nào (primary?) trên node này không
+ID=$(aws ec2 describe-instances --filters "Name=tag:Name,Values=devops-$NODE" "Name=instance-state-name,Values=running" \
+  --query "Reservations[0].Instances[0].InstanceId" --output text)
+aws ec2 stop-instances --force --instance-ids $ID; date
+watch -n 5 'kubectl get nodes; kubectl -n odoo get pods -o wide; kubectl get cluster -n databases'
+```
+- `-o jsonpath='{.items[0].spec.nodeName}'`: lấy đúng một trường (node của pod) thay vì cả bảng.
+- Tên EC2 = `devops-` + tên node (đặt trong Terraform), nên lọc theo tag `Name`.
+
+Diễn biến mong đợi (ghi lại giờ thật):
+
+| Khoảng | Chuyện gì xảy ra |
+|---|---|
+| 0 s | Watcher `000`. Nếu primary Postgres cũng ở node này: CNPG failover sang instance khác (~1-2 phút, mục 10f) |
+| ~40-60 s | Node `NotReady`; pod Odoo vẫn ghi `Running` (Kubernetes chưa biết chắc node chết hay chỉ mất mạng) |
+| +300 s | Hết `tolerationSeconds` → pod bị đuổi (`Terminating`); Longhorn xoá hẳn pod kẹt (`nodeDownPodDeletionPolicy`, mục 6) → tháo volume |
+| +1-2 phút | Pod mới trên **worker còn lại** (master bị loại bởi nodeAffinity), gắn volume (bản sao còn lại), init bỏ qua → `200` |
+
+Tổng cộng khoảng **6-8 phút** gián đoạn, gần hết là thời gian **chờ**: đây là giá của một pod + volume RWO.
+Volume Odoo `degraded` (mất 1 trong 3 bản sao) nhưng vẫn dùng được.
+```bash
+aws ec2 start-instances --instance-ids $ID
+kubectl get cluster pg -n databases                  # về 3/3; nếu instance kẹt lỗi xem 10h
+kubectl -n longhorn-system get volumes.longhorn.io -o custom-columns=PVC:.status.kubernetesStatus.pvcName,ROBUST:.status.robustness | grep odoo
+#   degraded → healthy sau khi Longhorn chép bù bản sao
+```
+
+**Bài 4. Rút ngắn thời gian chờ** (làm lại bài 3 với 30 giây):
+```bash
+helm upgrade odoo ./chart -n odoo --set nodeDownTolerationSeconds=30
+kubectl -n odoo get pod -l app.kubernetes.io/name=odoo -o jsonpath='{.items[0].spec.tolerations}'; echo
+```
+Lặp lại bài 3 → gián đoạn còn khoảng **2-3 phút**. Đánh đổi: thời gian ngắn thì node chỉ chập chờn mạng 30 giây cũng
+làm pod bị chuyển đi (tháo/gắn volume, Odoo khởi động lại). `--set` chỉ áp dụng cho lần upgrade đó: lần sau
+`helm upgrade` không có `--set` sẽ quay về 300 (muốn giữ thì sửa `values.yaml`).
+
+**Dọn**
+```bash
+kubectl -n odoo delete -f watcher.yaml
+```
+
+**Ghi kết quả** (điền khi chạy):
+
+| Bài | Gián đoạn (watcher) | Dữ liệu còn | Odoo restart |
+|---|---|---|---|
+| 1. Xoá pod | **34 s** `000` (04:21:04 → 04:21:38) | Có | Pod mới (đúng ý đồ) |
+| 2. Switchover Postgres | **~7 s**: `health+db=500`, `login=302/303` (04:35:06 → 04:35:13) | Có | **Không** (RESTARTS 0) |
+| 3. Tắt node (300 s) | **7 phút 7 giây** `000` (04:40:30 → 04:47:37) | Có (volume `degraded`, 2/3 bản sao) | Pod mới trên worker còn lại |
+| 4. Tắt node (30 s) | chưa làm | | |
+
+Nhận xét: bài 2 cho thấy probe không hỏi DB là đúng: Postgres đổi primary chỉ làm vài request lỗi trong ~7 s, Odoo tự
+mở kết nối mới, không bị restart. Bài 3: 7 phút gần hết là **chờ** (300 s toleration + tháo/gắn volume), đúng giới hạn
+của 1 pod + volume RWO; muốn nhanh hơn phải giảm toleration (bài 4) hoặc chạy 2 pod (13f).
