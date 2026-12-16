@@ -1,0 +1,89 @@
+# Default values of our Fineract chart. Print the final values of a release with:
+#   helm get values fineract -n fineract --all
+
+# ---------------------------------------------------------------- Fineract (API, Java Spring Boot)
+replicaCount: 1              # 1 is enough for the lab; no volume, so 2 would be possible later (see 14e)
+
+image:
+  repository: apache/fineract
+  tag: "1.16.1"              # latest release; pinned (never "latest")
+  pullPolicy: IfNotPresent   # default for a pinned tag
+
+# Connection to PostgreSQL (step 14b). Fineract uses TWO databases with the same user:
+#   tenantsDb = "tenant store": list of tenants and how to reach each tenant's database
+#   tenantDb  = data of the one tenant we create ("default")
+database:
+  host: pg-rw.databases.svc.cluster.local   # Service of the CNPG primary, in namespace databases
+  port: 5432                                # Postgres default
+  tenantsDb: fineract_tenants
+  tenantDb: fineract_default
+  existingSecret: fineract-db               # Secret in namespace fineract, keys username + password (14b)
+  # Two connection pools (HikariCP). The role is limited to 30 connections (14b): 10 + 10 + spare.
+  storePool:                                # pool to fineract_tenants
+    maxSize: 10                             # default 10 (FINERACT_HIKARI_MAXIMUM_POOL_SIZE)
+    minIdle: 3                              # default 3  (FINERACT_HIKARI_MINIMUM_IDLE)
+  tenantPool:                               # pool to fineract_default
+    maxSize: 10                             # default -1 = take pool_max_active from the tenants table = 40 (> our 30!)
+    minIdle: 2                              # default -1 = pool_min_idle from the tenants table = 20 kept open
+
+# Tenant "default", written into fineract_tenants by Liquibase on the FIRST start only.
+tenant:
+  identifier: default                       # default; clients send header Fineract-Platform-TenantId: default
+  description: Default Demo Tenant          # default
+  timezone: Asia/Ho_Chi_Minh                # default Asia/Kolkata; business date of the tenant follows this zone
+
+# Master password: encrypts the tenant DB password stored in fineract_tenants (AES).
+# Secret created by hand in 14d (key: password). Default "fineract". NEVER change it after the first start,
+# or Fineract can no longer decrypt the stored password and cannot open the tenant database.
+masterPasswordSecret: fineract-master
+
+javaToolOptions: "-Xmx1G -XX:MaxMetaspaceSize=256m"   # same as the official Kubernetes example; heap 1G < limit 2Gi
+
+service:
+  type: ClusterIP           # default
+  port: 8080                # plain HTTP: SSL is turned off in the pod (default would be HTTPS on 8443)
+
+resources:
+  requests:
+    cpu: 500m               # Liquibase on first start is CPU heavy (14a budget)
+    memory: 1536Mi          # heap 1G + metaspace + threads
+  limits:
+    cpu: "1"
+    memory: 2Gi             # OOMKilled above
+
+# Spring Boot actuator probes (/fineract-provider/actuator/health/liveness|readiness). They report the state of the
+# application itself, NOT the database (same idea as Odoo's /web/health): a Postgres switchover must not restart it.
+probes:
+  startup:                  # first start: Liquibase creates ~1000 tables. Allow 60 x 10 s = 10 min
+    periodSeconds: 10
+    failureThreshold: 60
+  readiness:
+    periodSeconds: 10
+    failureThreshold: 3
+  liveness:
+    periodSeconds: 20
+    failureThreshold: 3
+
+nodeDownTolerationSeconds: 300   # Kubernetes default (see Odoo 13e)
+avoidControlPlane: true          # master has no CPU left (14a)
+
+# ---------------------------------------------------------------- Mifos X web-app (UI, Angular served by nginx)
+web:
+  replicaCount: 1
+  image:
+    repository: openmf/web-app
+    tag: "dev-0afda14"       # web-app has no tag per Fineract release; pinned dev build (16/12/2026). Fallback: see 14d
+    pullPolicy: IfNotPresent
+  service:
+    type: ClusterIP
+    port: 80                 # nginx default
+  # nginx in this pod also forwards /fineract-provider/ to the Fineract Service (reverse proxy), so the browser
+  # talks to ONE address: no second port-forward, no CORS. The UI then calls <its own origin>/fineract-provider/api/v1.
+  defaultLanguage: en-US
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi

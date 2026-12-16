@@ -36,7 +36,7 @@ cluster:
     database: app             # default: first database "app", owner "app"; password in Secret pg-app
     owner: app
   # Extra login roles (users), one per application. The operator creates them and keeps them as written here
-  # (declarative role management: Cluster.spec.managed.roles). Added for Odoo in step 13b.
+  # (declarative role management: Cluster.spec.managed.roles). Odoo: step 13b, Fineract: step 14b.
   roles:
     - name: odoo
       ensure: present          # default; "absent" would drop the role
@@ -51,10 +51,23 @@ cluster:
       connectionLimit: 40      # default -1 (no limit); keeps Odoo from using all 100 max_connections
       passwordSecret:
         name: odoo-db          # Secret in THIS namespace (databases), keys username + password, created by hand
+    - name: fineract           # added in step 14b
+      ensure: present          # default
+      comment: Fineract application user
+      login: true
+      superuser: false         # default; owning its 2 databases is enough for Liquibase to create tables
+      createdb: false          # default; both databases are made for it below
+      createrole: false        # default
+      inherit: true            # default
+      replication: false       # default
+      bypassrls: false         # default
+      connectionLimit: 30      # default -1; 2 Hikari pools x 10 + room while an old pod shuts down
+      passwordSecret:
+        name: fineract-db      # Secret in namespace databases, keys username + password, created by hand
   monitoring:
     enabled: false            # default: no Prometheus Operator in this cluster
 
-# Databases managed by the operator (one CloudNativePG "Database" object each, named pg-<name>). Added in step 13b.
+# Databases managed by the operator (one CloudNativePG "Database" object each, named pg-<name>). Added in steps 13b, 14b.
 databases:
   - name: odoo
     owner: odoo                    # the role above; must exist first (the operator retries until it does)
@@ -62,6 +75,19 @@ databases:
     encoding: UTF8                 # default; Odoo requires UTF8
     template: template1            # default
     databaseReclaimPolicy: retain  # default: removing this entry (or helm uninstall) keeps the data in Postgres
+  # Fineract (step 14b): one "tenant store" database + one database per tenant (only tenant "default" here).
+  - name: fineract_tenants         # list of tenants and how to reach their databases
+    owner: fineract                # owner = all rights on the database and its public schema (Postgres 15+)
+    ensure: present                # default
+    encoding: UTF8                 # default
+    template: template1            # default
+    databaseReclaimPolicy: retain  # default
+  - name: fineract_default         # data of tenant "default": clients, loans, accounting...
+    owner: fineract
+    ensure: present                # default
+    encoding: UTF8                 # default
+    template: template1            # default
+    databaseReclaimPolicy: retain  # default
 
 backups:
   enabled: false              # default; backups to S3 come later

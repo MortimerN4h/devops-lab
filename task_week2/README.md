@@ -767,6 +767,12 @@ trình duyệt ──port-forward──► Service odoo :8069 ──► pod Odoo
                                                       └─ SQL → Service pg-rw → primary của cluster pg
 ```
 
+**Khi nào app cần PVC?** Ổ đĩa trong container là tạm thời: xoá pod là mất file. Nên **chương trình nào tự ghi file
+cần giữ thì cần PVC**. Postgres ghi file dữ liệu → có PVC (`pg-1..3`). Odoo luôn ghi filestore → cần PVC `odoo-data`;
+mất filestore thì DB vẫn trỏ tới file nhưng file không còn → ảnh vỡ, PDF lỗi. App cất **mọi thứ** vào DB (như
+Fineract ở mục 14, gọi là *stateless*) thì không cần PVC riêng, nhưng DB của nó vẫn cần. Longhorn **không phải
+database**, nó là ổ đĩa ảo cấp PVC và chép sang nhiều node.
+
 Việc của DevOps ở đây giống deploy bất kỳ web app có sẵn nào: chọn image, cấu hình, cấp DB + volume + Secret,
 khởi tạo lần đầu, cho truy cập, và kiểm tra nó sống sót khi pod/node/DB gặp sự cố.
 
@@ -1157,3 +1163,276 @@ kubectl -n odoo delete -f watcher.yaml
 Nhận xét: bài 2 cho thấy probe không hỏi DB là đúng: Postgres đổi primary chỉ làm vài request lỗi trong ~7 s, Odoo tự
 mở kết nối mới, không bị restart. Bài 3: 7 phút gần hết là **chờ** (300 s toleration + tháo/gắn volume), đúng giới hạn
 của 1 pod + volume RWO; muốn nhanh hơn phải giảm toleration (bài 4) hoặc chạy 2 pod (13f).
+
+## 14. Fineract trên cluster (dùng chung PostgreSQL `pg`)
+
+**Apache Fineract** là phần mềm **lõi ngân hàng** (core banking) mã nguồn mở, dành cho tài chính vi mô, quỹ tín dụng,
+ngân hàng nhỏ: quản lý khách hàng, khoản vay, sổ tiết kiệm, kế toán. Fineract viết bằng **Java (Spring Boot)**. Bản thân
+nó **chỉ là API** (REST/JSON), không có giao diện. Giao diện là một app riêng: **Mifos X web-app** (Angular, chạy trên nginx).
+
+So với Odoo (mục 13):
+
+| | Odoo | Fineract |
+|---|---|---|
+| Ngôn ngữ | Python | Java (Spring Boot), RAM khởi điểm lớn hơn (JVM) |
+| Giao diện | Nằm chung trong tiến trình Odoo | **Pod riêng** (web-app); trình duyệt tải web-app rồi **tự gọi API** Fineract |
+| Database | 1 database `odoo` | **2 database**: `fineract_tenants` + `fineract_default` (xem "tenant" bên dưới) |
+| Tạo bảng | Mình chạy `odoo -i base` (init container) | **Tự chạy Liquibase** mỗi lần khởi động: thấy bảng nào thiếu thì tạo, lần đầu mất vài phút |
+| File trên đĩa | Filestore luôn có → cần PVC | Không ghi file cần giữ (trừ khi dùng tính năng upload tài liệu) → **không cần PVC** |
+| Cổng | 8069 (HTTP) | 8443 HTTPS mặc định; mình **tắt SSL** → 8080 HTTP |
+
+**Tenant là gì?** Fineract được thiết kế để **một server phục vụ nhiều tổ chức** (mỗi tổ chức = 1 *tenant*), dữ liệu
+mỗi tổ chức nằm ở database riêng:
+
+```
+fineract_tenants   = "danh bạ": bảng tenants + tenant_server_connections
+                     (tenant "default" → host pg-rw, database fineract_default, user fineract)
+fineract_default   = dữ liệu thật của tenant "default": khách hàng, khoản vay, kế toán...
+```
+Mỗi request API gửi kèm header `Fineract-Platform-TenantId: default` để Fineract biết dùng database nào. Lab chỉ dùng
+1 tenant `default`.
+
+```
+trình duyệt ─port-forward 18080─► Service fineract-web :80 ──► pod web-app (nginx, file HTML/JS Angular)
+     │
+     └─port-forward 18443─► Service fineract :8080 ──► pod fineract (Java)
+                                                        └─ JDBC → Service pg-rw → fineract_tenants, fineract_default
+```
+Trình duyệt gọi API **trực tiếp** (không đi qua pod web-app), nên cần 2 port-forward và Fineract phải cho phép
+CORS (trang ở cổng 18080 gọi API ở cổng 18443).
+
+Vài khái niệm nghiệp vụ sẽ gặp ở 14d (đủ để thao tác, không đi sâu): **Office** (chi nhánh, có sẵn "Head Office") →
+**Client** (khách hàng, thuộc 1 office) → **Loan product** (mẫu khoản vay: lãi suất, kỳ hạn) → **Loan** (khoản vay cụ
+thể của 1 client: tạo → duyệt → giải ngân → trả nợ).
+
+Kế hoạch: 14a kiểm tra cluster, chọn version · 14b user + 2 database trong `pg` · 14c tự viết Helm chart (theo khuôn
+chart Odoo) · 14d cài, chờ Liquibase, dùng thử · 14e thử HA.
+
+### 14a. Kiểm tra cluster, chọn version
+
+**1. Cluster khỏe chưa** (sau khi bật lại worker-2 ở 13e bài 3). Dùng lại các lệnh ở 13a:
+```bash
+kubectl get nodes                                        # 3 node Ready
+kubectl get pods -A | grep -vE 'Running|Completed'       # chỉ còn dòng tiêu đề
+kubectl get cluster pg -n databases                      # 3/3, "Cluster in healthy state"
+kubectl -n longhorn-system get volumes.longhorn.io       # mọi volume healthy (pg-3, mongo-rs0-0 đã tự lành)
+```
+
+**2. Còn bao nhiêu chỗ** (request, vì scheduler xếp theo request):
+```bash
+kubectl describe nodes | grep -E '^Name:|^  cpu  |^  memory  '
+kubectl top nodes
+kubectl get pods -A -o wide | grep -E 'odoo|pg-|mongo-rs0'   # pod nặng nằm ở node nào
+```
+Kết quả khi chạy thử (16/12, đã có Odoo):
+
+| Node | CPU request | RAM request | Còn trống (request) |
+|---|---|---|---|
+| rke2-master | 1965m (98%) | 3.5 Gi | gần 0 → không đặt Fineract (chart cũng cấm như Odoo) |
+| rke2-worker | 1240m (62%) | 2.3 Gi | ~760m CPU, ~5 Gi (Odoo đang ở đây) |
+| rke2-worker-2 | 890m (44%) | 1.1 Gi | ~1.1 CPU, ~6 Gi |
+
+**Ngân sách cho Fineract** (dựa trên ví dụ Kubernetes chính thức của Fineract: 200m/1Gi request, 1 CPU/2Gi limit):
+
+| Pod | Request | Limit | Ghi chú |
+|---|---|---|---|
+| fineract | 500m CPU / 1.5 Gi | 1 CPU / 2 Gi | JVM `-Xmx1G` (heap) + phần ngoài heap ~0.5 Gi. CPU request cao hơn ví dụ vì Liquibase lần đầu nặng |
+| web-app | 50m / 64 Mi | 200m / 128 Mi | nginx chỉ trả file tĩnh |
+
+Vừa trên cả 2 worker. Nếu sau này cần thêm chỗ cho app thứ 3 thì có thể giảm request (sau khi đo mức dùng thật bằng
+`kubectl top pod`).
+
+**3. Ngân sách kết nối Postgres.** Cluster `pg` có `max_connections: 100`. Mỗi app một role với `connectionLimit` riêng
+để không app nào chiếm hết:
+```bash
+kubectl -n databases exec pg-1 -c postgres -- psql -tAc \
+  "select usename, count(*) from pg_stat_activity where usename is not null group by 1"
+# lúc chạy thử: postgres 2, odoo 2, streaming_replica 2
+```
+Fineract có **2 pool kết nối** (Hikari): 1 cho `fineract_tenants`, 1 cho `fineract_default`. Mình sẽ đặt mỗi pool
+tối đa 10 → role `fineract` giới hạn `connectionLimit: 30` (dư cho lúc pod cũ chưa tắt hẳn). Tổng: odoo 40 + fineract
+30 + superuser/replication ~10 = 80 < 100, còn ~20 cho app thứ 3 (hoặc tăng `max_connections` khi cần).
+
+**4. Chọn version** (ghim tag cố định, không dùng `latest`, giống Odoo):
+
+| Thành phần | Image | Lý do |
+|---|---|---|
+| Fineract | `apache/fineract:1.16.1` | Bản phát hành mới nhất (10/2026) trên Docker Hub |
+| web-app | `openmf/web-app:<tag cụ thể>` | web-app không ra tag theo từng bản Fineract (chỉ có `1.14` và `dev-<commit>`). Ở 14c chọn 1 tag `dev-<commit>` gần ngày phát hành 1.16.1 và thử đăng nhập; nếu lỗi thì lùi cả cặp về Fineract `1.14.0` + web-app `1.14` |
+
+Xem tag có sẵn trên Docker Hub (không cần đăng nhập):
+```bash
+curl -s "https://hub.docker.com/v2/repositories/apache/fineract/tags?page_size=10" | grep -o '"name":"[^"]*"'
+curl -s "https://hub.docker.com/v2/repositories/openmf/web-app/tags?page_size=10" | grep -o '"name":"[^"]*"'
+```
+- `curl -s`: tải trang web, `-s` = im lặng (không in thanh tiến trình). Docker Hub trả JSON danh sách tag.
+- `grep -o '"name":"[^"]*"'`: chỉ in phần khớp mẫu (`-o`), tức các cặp `"name":"<tag>"`.
+
+**Không cần** kiểm tra StorageClass lần này: Fineract không có PVC, dữ liệu nằm trong volume của `pg` (đã có).
+
+### 14b. User + 2 database cho Fineract trong cluster `pg`
+
+Cách làm **y hệt 13b** (xem lại 13b nếu quên ý nghĩa từng lệnh), chỉ khác: 1 role nhưng **2 database**. Đã thêm vào
+[`postgres/cluster-values.yaml`](postgres/cluster-values.yaml):
+
+| Khai báo | Object chart tạo | Operator làm |
+|---|---|---|
+| `cluster.roles: [..., fineract]` | thêm vào `spec.managed.roles` của `Cluster` `pg` | `CREATE ROLE fineract LOGIN CONNECTION LIMIT 30`, mật khẩu từ Secret `fineract-db` |
+| `databases: [..., fineract_tenants]` | `kind: Database` tên `pg-fineract-tenants` | `CREATE DATABASE fineract_tenants OWNER fineract` |
+| `databases: [..., fineract_default]` | `kind: Database` tên `pg-fineract-default` | `CREATE DATABASE fineract_default OWNER fineract` |
+
+Tên object Kubernetes không được có dấu `_`, nên chart đổi thành `-`: `fineract_tenants` → `pg-fineract-tenants`.
+Tên database **bên trong Postgres** vẫn giữ `_`.
+
+**Vì sao chỉ cần `owner`, không cần superuser?** Script khởi tạo mẫu của Fineract (docker compose) chỉ làm: tạo user,
+tạo 2 database, `GRANT ALL` trên database và schema `public`. Từ Postgres 15, schema `public` thuộc về **chủ database**,
+nên đặt `owner: fineract` đã bao gồm hết các quyền đó: Liquibase của Fineract tự tạo bảng được.
+
+**1. Namespace + Secret mật khẩu** (cùng mật khẩu ở `databases` và `fineract`, không in ra):
+```bash
+kubectl create namespace fineract
+PW=$(openssl rand -hex 16)
+for NS in databases fineract; do
+  kubectl -n $NS create secret generic fineract-db --type=kubernetes.io/basic-auth \
+    --from-literal=username=fineract --from-literal=password="$PW"
+done
+unset PW
+kubectl -n databases label secret fineract-db cnpg.io/reload=true
+kubectl get secret fineract-db -n databases; kubectl get secret fineract-db -n fineract   # DATA = 2
+```
+
+**2. Xem trước rồi upgrade:**
+```bash
+cd ~/devops-tma/task_week2/postgres
+helm get manifest pg -n databases > /tmp/pg-old.yaml
+helm template pg cnpg/cluster --version 0.9.0 -n databases -f cluster-values.yaml > /tmp/pg-new.yaml
+diff /tmp/pg-old.yaml /tmp/pg-new.yaml
+```
+Phải chỉ thấy: thêm role `fineract` (khối `name: fineract`, `connectionLimit: 30`) và 2 object `kind: Database`
+(`pg-fineract-tenants`, `pg-fineract-default`), cộng job `pg-ping-test` như lần trước (là `helm test`, không được cài).
+Không có gì đổi ở pod/storage → không instance nào restart.
+```bash
+helm upgrade pg cnpg/cluster --version 0.9.0 -n databases -f cluster-values.yaml
+helm history pg -n databases          # thêm 1 revision mới
+```
+
+**3. Kiểm tra:**
+```bash
+kubectl -n databases get database                              # 3 dòng, APPLIED true: pg-odoo, pg-fineract-tenants, pg-fineract-default
+kubectl cnpg psql pg -n databases -- -c '\du fineract'         # Connection limit 30
+kubectl cnpg psql pg -n databases -- -c '\l fineract*'         # 2 database, owner fineract, UTF8
+```
+
+**4. Đăng nhập thử như Fineract sẽ làm** (từ namespace `fineract`, vào **cả 2** database):
+```bash
+for DB in fineract_tenants fineract_default; do
+  kubectl -n fineract run pgcheck --rm -i --restart=Never --image=ghcr.io/cloudnative-pg/postgresql:17 \
+    --env=PGPASSWORD="$(kubectl -n fineract get secret fineract-db -o jsonpath='{.data.password}' | base64 -d)" \
+    -- psql -h pg-rw.databases.svc.cluster.local -U fineract -d $DB \
+       -c 'select current_user, current_database(), pg_is_in_recovery()' \
+       -c 'create table t(x int); drop table t'
+done
+#  fineract | fineract_tenants | f      + CREATE TABLE / DROP TABLE
+#  fineract | fineract_default | f      + CREATE TABLE / DROP TABLE
+```
+- Hai `-c` liên tiếp: `psql` chạy lần lượt từng câu. Câu thứ 2 **tạo rồi xoá một bảng thử** để chắc user `fineract`
+  có quyền tạo bảng (đúng việc Liquibase sẽ làm ở 14d). Thấy `CREATE TABLE` và `DROP TABLE` là đủ quyền.
+- Vòng `for DB in ...`: chạy pod tạm 2 lần, mỗi lần một database. Pod tên `pgcheck` dùng lại được vì `--rm` đã xoá pod
+  lần trước.
+
+Kiểm tra số kết nối vẫn như cũ (Fineract chưa chạy nên chưa có kết nối nào của `fineract`):
+```bash
+kubectl -n databases exec pg-1 -c postgres -- psql -tAc \
+  "select usename, count(*) from pg_stat_activity where usename is not null group by 1"
+```
+(`pg-1` là primary lúc viết; nếu đã switchover thì xem primary bằng `kubectl get cluster pg -n databases`.)
+
+**Gỡ** (khi không dùng Fineract nữa): `ensure: absent` cho 2 database rồi role, `helm upgrade`, sau đó xoá khai báo;
+`kubectl -n databases delete secret fineract-db; kubectl -n fineract delete secret fineract-db`.
+
+### 14c. Tự viết Helm chart cho Fineract
+
+Fineract không có chart chính thức trên Artifact Hub; repo Fineract chỉ có vài manifest mẫu trong thư mục `kubernetes/`
+(dùng MySQL, image `latest`). Mình viết chart theo **khuôn chart Odoo** (13c), đọc cấu hình thật của bản 1.16.1
+(`application.properties`, ví dụ Kubernetes, image config) để chọn giá trị.
+
+```
+task_week2/fineract/chart/
+├── Chart.yaml              tên, version chart 0.1.0, appVersion 1.16.1
+├── values.yaml             mọi giá trị chỉnh được (image, DB, pool, tenant, tài nguyên, probes, web-app)
+└── templates/
+    ├── _helpers.tpl        tên, label, tolerations + affinity dùng chung cho 2 Deployment
+    ├── deployment.yaml     Fineract API (Java), cấu hình 100% bằng biến môi trường
+    ├── service.yaml        fineract :8080
+    ├── web-configmap.yaml  file nginx default.conf cho pod web-app (phục vụ UI + chuyển tiếp API)
+    ├── web-deployment.yaml Mifos X web-app (nginx)
+    ├── web-service.yaml    fineract-web :80
+    └── NOTES.txt           hướng dẫn in ra sau khi cài
+```
+
+**Khác chart Odoo ở đâu, vì sao:**
+
+| | Odoo (13c) | Fineract (14c) | Lý do |
+|---|---|---|---|
+| Số thành phần | 1 Deployment | **2 Deployment** (API + web) | UI là app riêng |
+| Phân biệt pod | label `name` + `instance` | thêm label **`app.kubernetes.io/component: api` / `web`** | Thiếu label này thì Service `fineract` sẽ chọn cả pod web (cùng `name`, `instance`) |
+| Cấu hình | File `odoo.conf` (ConfigMap + init container chèn mật khẩu) | **Biến môi trường** `FINERACT_*` | Spring Boot đọc `${BIẾN:mặc định}` trong `application.properties` |
+| Tạo bảng | Init container `odoo -i base` | **Không cần gì**: Liquibase tự chạy khi app khởi động | Lần sau Liquibase thấy bảng đã đủ thì bỏ qua |
+| Volume | PVC filestore | **Không có** | Stateless (xem đầu mục 13) |
+| Strategy | `Recreate` (bắt buộc vì volume RWO) | **`RollingUpdate`**, `maxUnavailable: 0` | Không có volume → khởi động pod mới, chờ Ready rồi mới tắt pod cũ: nâng cấp **không gián đoạn** |
+| User trong container | uid 100 (`odoo`) | uid 65534 (`nobody`, xem cấu hình image) | `runAsNonRoot: true` như Odoo |
+
+**Những quyết định quan trọng trong `values.yaml`:**
+
+1. **Tắt SSL trong pod** (`FINERACT_SERVER_SSL_ENABLED=false`, cổng 8080). Mặc định Fineract chạy HTTPS cổng 8443 với
+   chứng chỉ tự ký (`keystore.jks` có sẵn trong image, mật khẩu công khai) → không có giá trị bảo mật thật, lại làm
+   probe và nginx phải bỏ qua kiểm tra chứng chỉ. HTTPS thật sẽ đặt ở Ingress sau này.
+2. **Giới hạn pool kết nối.** Đọc mã nguồn mới thấy: pool của tenant mặc định lấy cấu hình từ bảng
+   `tenant_server_connections` = **tối đa 40, luôn giữ sẵn 20** kết nối, vượt `connectionLimit: 30` của role (14b) →
+   lỗi `too many connections for role "fineract"`. Chart ghi đè bằng `FINERACT_CONFIG_MAX_POOL_SIZE=10`,
+   `FINERACT_CONFIG_MIN_POOL_SIZE=2`. Cộng pool `fineract_tenants` (10) = tối đa 20 < 30.
+3. **Master password** (`FINERACT_DEFAULT_TENANTDB_MASTER_PASSWORD`, mặc định `fineract`): Fineract lưu mật khẩu DB
+   của tenant vào bảng trong `fineract_tenants`, **mã hoá** bằng master password này. Lấy từ Secret `fineract-master`
+   (tạo ở 14d). **Không đổi sau lần chạy đầu**, nếu không Fineract không giải mã được, không mở được DB tenant.
+4. **Tenant `default`** với timezone `Asia/Ho_Chi_Minh` (mặc định `Asia/Kolkata`). Chỉ được ghi vào DB **ở lần khởi
+   động đầu tiên**; đổi values sau đó không có tác dụng (phải sửa trong DB).
+5. **JVM**: `JAVA_TOOL_OPTIONS=-Xmx1G -XX:MaxMetaspaceSize=256m` (giống ví dụ chính thức). Biến `JAVA_TOOL_OPTIONS`
+   được mọi lệnh `java` tự đọc, không cần sửa lệnh khởi động của image. Heap 1 GiB + metaspace + thread ≈ 1.5 GiB →
+   request 1536Mi, limit 2Gi.
+6. **Probes**: `/fineract-provider/actuator/health/liveness` và `/readiness` (Spring Boot actuator). Hai nhóm này mặc
+   định **chỉ** báo trạng thái của chính app, không hỏi Postgres → switchover Postgres không làm restart Fineract (cùng
+   ý đồ với `/web/health` của Odoo). `startupProbe` cho tới 60 × 10 s = 10 phút vì lần đầu Liquibase tạo rất nhiều bảng.
+
+**Thay đổi so với plan ban đầu: chỉ 1 port-forward, không cần CORS.** Ví dụ Kubernetes chính thức của Fineract cho
+nginx của web-app làm luôn **reverse proxy**: đường dẫn `/fineract-provider/...` được nginx chuyển sang Service
+`fineract`. Mình làm theo:
+
+```
+trình duyệt ─pf 18080─► Service fineract-web :80 ─► nginx (pod web)
+                                                      ├─ /                    → file HTML/JS của Angular
+                                                      └─ /fineract-provider/  → Service fineract :8080 → pod Fineract
+```
+- Trong `web-deployment.yaml`, `FINERACT_API_URL=""`: khi để trống, web-app dùng **chính địa chỉ đang mở trang**
+  (`http://localhost:18080`) làm địa chỉ API → gọi `http://localhost:18080/fineract-provider/api/v1/...` → nginx chuyển
+  tiếp. Đổi cổng port-forward cũng không phải sửa gì.
+- Image web-app khi khởi động chạy `envsubst` để ghi các biến `FINERACT_*`, `MIFOS_*` vào file `assets/env.js` mà
+  Angular đọc. Đó là cách cấu hình một app frontend **đã build sẵn** mà không phải build lại.
+- `MIFOS_ALLOW_SERVER_SWITCH_SELECTOR=false`: mặc định trang login cho chọn server demo công khai của Mifos; tắt để
+  chỉ dùng server của mình.
+- `subPath: default.conf`: gắn **một file** từ ConfigMap đè lên `/etc/nginx/conf.d/default.conf` của image, các file
+  khác trong thư mục giữ nguyên.
+
+**Version web-app:** ghim `openmf/web-app:dev-0afda14` (bản build mới nhất lúc viết). Web-app không ra tag theo từng
+bản Fineract nên đây là điểm cần **thử** ở 14d: đăng nhập được, mở được danh sách khách hàng/khoản vay là ổn. Nếu lỗi
+thì lùi cả cặp về Fineract `1.14.0` + web-app `1.14` (2 dòng `tag` trong values).
+
+**Kiểm tra chart** (không cài gì, như 13c):
+```bash
+cd ~/devops-tma/task_week2/fineract/chart
+helm lint .                                                    # 0 chart(s) failed (INFO icon là gợi ý, bỏ qua)
+helm template fineract . -n fineract | less                   # xem YAML sinh ra (q để thoát)
+helm template fineract . -n fineract | kubectl apply --dry-run=server -n fineract -f -
+# configmap/fineract-web, service/fineract, service/fineract-web, deployment.apps/fineract, deployment.apps/fineract-web
+#   created (server dry run)  → API server chấp nhận cả 5 object
+helm template fineract . -n fineract | grep -E '^kind:|component:'   # mỗi object (kind) mang đúng label api hoặc web
+```

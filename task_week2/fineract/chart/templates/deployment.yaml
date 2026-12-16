@@ -1,0 +1,127 @@
+# Fineract API. No volume (everything lives in Postgres), so unlike Odoo it can use RollingUpdate.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "fineract.fullname" . }}
+  labels:
+    {{- include "fineract.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  replicas: {{ .Values.replicaCount }}
+  strategy:
+    type: RollingUpdate     # default: start the new pod, wait until it is Ready, then stop the old one
+    rollingUpdate:
+      maxSurge: 1           # default 25% (rounded up = 1): one extra pod during an upgrade
+      maxUnavailable: 0     # default 25% (rounded down = 0): never fewer Ready pods than replicas
+  selector:
+    matchLabels:
+      {{- include "fineract.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: api
+  template:
+    metadata:
+      labels:
+        {{- include "fineract.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: api
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534       # user "nobody" of the image (image config: User = nobody:nogroup)
+        runAsGroup: 65534
+      terminationGracePeriodSeconds: 45   # default 30; Spring "graceful" shutdown may itself take 30 s
+      {{- include "fineract.placement" . | nindent 6 }}
+      containers:
+        - name: fineract
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # no command/args: the image runs "java ... org.apache.fineract.ServerApplication"
+          env:
+            # --- HTTP server
+            - name: FINERACT_SERVER_SSL_ENABLED
+              value: "false"           # default true (self-signed cert); TLS belongs to an Ingress later
+            - name: FINERACT_SERVER_PORT
+              value: {{ .Values.service.port | quote }}   # default 8443
+            - name: FINERACT_NODE_ID
+              value: "1"               # default 1
+            # --- pool 1: tenant store (fineract_tenants)
+            - name: FINERACT_HIKARI_DRIVER_SOURCE_CLASS_NAME
+              value: org.postgresql.Driver   # default
+            - name: FINERACT_HIKARI_JDBC_URL
+              value: "jdbc:postgresql://{{ .Values.database.host }}:{{ .Values.database.port }}/{{ .Values.database.tenantsDb }}"
+            - name: FINERACT_HIKARI_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.existingSecret }}
+                  key: username
+            - name: FINERACT_HIKARI_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.existingSecret }}
+                  key: password
+            - name: FINERACT_HIKARI_MAXIMUM_POOL_SIZE
+              value: {{ .Values.database.storePool.maxSize | quote }}
+            - name: FINERACT_HIKARI_MINIMUM_IDLE
+              value: {{ .Values.database.storePool.minIdle | quote }}
+            # --- tenant "default" (fineract_default); written into fineract_tenants on the first start
+            - name: FINERACT_DEFAULT_TENANTDB_HOSTNAME
+              value: {{ .Values.database.host | quote }}
+            - name: FINERACT_DEFAULT_TENANTDB_PORT
+              value: {{ .Values.database.port | quote }}
+            - name: FINERACT_DEFAULT_TENANTDB_NAME
+              value: {{ .Values.database.tenantDb | quote }}
+            - name: FINERACT_DEFAULT_TENANTDB_UID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.existingSecret }}
+                  key: username
+            - name: FINERACT_DEFAULT_TENANTDB_PWD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.existingSecret }}
+                  key: password
+            - name: FINERACT_DEFAULT_TENANTDB_CONN_PARAMS
+              value: ""                # default: no extra JDBC parameters
+            - name: FINERACT_DEFAULT_TENANTDB_IDENTIFIER
+              value: {{ .Values.tenant.identifier | quote }}
+            - name: FINERACT_DEFAULT_TENANTDB_DESCRIPTION
+              value: {{ .Values.tenant.description | quote }}
+            - name: FINERACT_DEFAULT_TENANTDB_TIMEZONE
+              value: {{ .Values.tenant.timezone | quote }}
+            - name: FINERACT_DEFAULT_TENANTDB_MASTER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.masterPasswordSecret }}
+                  key: password
+            # --- pool 2: tenant database (overrides the 40/20 stored in fineract_tenants)
+            - name: FINERACT_CONFIG_MAX_POOL_SIZE
+              value: {{ .Values.database.tenantPool.maxSize | quote }}
+            - name: FINERACT_CONFIG_MIN_POOL_SIZE
+              value: {{ .Values.database.tenantPool.minIdle | quote }}
+            # --- JVM
+            - name: JAVA_TOOL_OPTIONS
+              value: {{ .Values.javaToolOptions | quote }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.service.port }}
+              protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /fineract-provider/actuator/health/liveness
+              port: http
+            periodSeconds: {{ .Values.probes.startup.periodSeconds }}
+            failureThreshold: {{ .Values.probes.startup.failureThreshold }}
+          readinessProbe:
+            httpGet:
+              path: /fineract-provider/actuator/health/readiness
+              port: http
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+            timeoutSeconds: 5          # default 1
+          livenessProbe:
+            httpGet:
+              path: /fineract-provider/actuator/health/liveness
+              port: http
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+            timeoutSeconds: 5
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}

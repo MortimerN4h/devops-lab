@@ -1,0 +1,10 @@
+Fineract {{ .Chart.AppVersion }} installed as release "{{ .Release.Name }}" in namespace "{{ .Release.Namespace }}".
+
+First start: Liquibase creates the tables (several minutes). Follow it with:
+  kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "fineract.fullname" . }} -f
+Ready when the pod shows 1/1 READY:
+  kubectl -n {{ .Release.Namespace }} get pods -w
+
+Open the UI (one port-forward: nginx of the web pod also forwards /fineract-provider/ to the API):
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "fineract.fullname" . }}-web 18080:{{ .Values.web.service.port }}
+  -> http://localhost:18080  (login: mifos / password -> change it right away)

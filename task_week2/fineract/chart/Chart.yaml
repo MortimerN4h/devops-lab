@@ -1,0 +1,7 @@
+# Our own chart for Apache Fineract (API) + Mifos X web-app (UI). Same layout as ../../odoo/chart.
+apiVersion: v2              # chart format of Helm 3 and 4
+name: fineract
+description: Apache Fineract core banking API + Mifos X web-app, using an existing PostgreSQL (CloudNativePG cluster "pg")
+type: application           # default
+version: 0.1.0              # version of the CHART (templates)
+appVersion: "1.16.1"        # version of Fineract inside; only a label, the real tags are in values.yaml

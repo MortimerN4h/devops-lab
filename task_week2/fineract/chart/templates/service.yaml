@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "fineract.fullname" . }}
+  labels:
+    {{- include "fineract.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "fineract.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: api   # only the API pods, not the web pod
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http
+      protocol: TCP                    # default

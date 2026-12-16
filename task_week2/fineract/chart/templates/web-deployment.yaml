@@ -1,0 +1,75 @@
+# Mifos X web-app: static Angular files served by nginx. Stateless, tiny.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "fineract.fullname" . }}-web
+  labels:
+    {{- include "fineract.labels" . | nindent 4 }}
+    app.kubernetes.io/component: web
+spec:
+  replicas: {{ .Values.web.replicaCount }}
+  strategy:
+    type: RollingUpdate     # default
+  selector:
+    matchLabels:
+      {{- include "fineract.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: web
+  template:
+    metadata:
+      labels:
+        {{- include "fineract.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: web
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/web-configmap.yaml") . | sha256sum }}
+    spec:
+      # runs as root like the stock nginx image: at start it writes assets/env.js from the env below (envsubst),
+      # then nginx drops to user "nginx" for the worker processes.
+      {{- include "fineract.placement" . | nindent 6 }}
+      containers:
+        - name: web
+          image: "{{ .Values.web.image.repository }}:{{ .Values.web.image.tag }}"
+          imagePullPolicy: {{ .Values.web.image.pullPolicy }}
+          env:
+            # Read by the image at start and written into assets/env.js (window.env). Empty URL = "the address
+            # the browser used to open the UI", so it works with any port-forward port.
+            - name: FINERACT_API_URLS
+              value: ""
+            - name: FINERACT_API_URL
+              value: ""
+            - name: FINERACT_API_PROVIDER
+              value: /fineract-provider/api   # default
+            - name: FINERACT_API_VERSION
+              value: /v1                      # default
+            - name: FINERACT_PLATFORM_TENANT_IDENTIFIER
+              value: {{ .Values.tenant.identifier | quote }}   # default "default"
+            - name: MIFOS_ALLOW_SERVER_SWITCH_SELECTOR
+              value: "false"   # default true: login page offers public demo servers; we want only ours
+            - name: MIFOS_DEFAULT_LANGUAGE
+              value: {{ .Values.web.defaultLanguage | quote }}
+            - name: MIFOS_SUPPORTED_LANGUAGES
+              value: {{ .Values.web.defaultLanguage | quote }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.web.service.port }}
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.web.resources | nindent 12 }}
+          volumeMounts:
+            - name: nginx-conf
+              mountPath: /etc/nginx/conf.d/default.conf
+              subPath: default.conf    # replace ONE file, keep the rest of /etc/nginx/conf.d
+              readOnly: true
+      volumes:
+        - name: nginx-conf
+          configMap:
+            name: {{ include "fineract.fullname" . }}-web
