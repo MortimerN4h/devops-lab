@@ -1,0 +1,26 @@
+# Test pod for step 13e: every 2 seconds, call Odoo through its Service from inside the cluster and print the HTTP codes.
+#   kubectl apply -f watcher.yaml && kubectl -n odoo logs -f watcher
+# Holds no data; delete it after the tests: kubectl -n odoo delete -f watcher.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: watcher
+  namespace: odoo
+spec:
+  nodeName: rke2-master        # placed directly on the master (no scheduler): the master is never stopped in 13e
+  restartPolicy: Never         # a bare test pod: if it stops, it stays stopped
+  containers:
+    - name: curl
+      image: curlimages/curl:8.24.0
+      command:
+        - sh
+        - -c
+        - |
+          while true; do
+            # health+db: Odoo alive AND able to connect to Postgres (?db_server_status=1, Odoo 20)
+            h=$(curl -s -o /dev/null -w "%{http_code}" -m 3 "http://odoo:8069/web/health?db_server_status=1")
+            # login: the login page reads the odoo database
+            l=$(curl -s -o /dev/null -w "%{http_code}" -m 5 http://odoo:8069/web/login)
+            echo "$(date +%T) health+db=$h login=$l"
+            sleep 2
+          done
