@@ -1,0 +1,29 @@
+# Test pod for step 14e: every 2 seconds, call Fineract from inside the cluster and print the HTTP codes.
+#   kubectl apply -f watcher.yaml && kubectl -n fineract logs -f watcher
+# Holds no data; delete it after the tests: kubectl -n fineract delete -f watcher.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: watcher
+  namespace: fineract
+spec:
+  nodeName: rke2-master        # placed directly on the master (no scheduler): the master is never stopped in 14e
+  restartPolicy: Never         # a bare test pod: if it stops, it stays stopped
+  containers:
+    - name: curl
+      image: curlimages/curl:8.24.0
+      command:
+        - sh
+        - -c
+        - |
+          B=/fineract-provider/actuator/health
+          while true; do
+            # app: the readiness group = state of Fineract itself (what the readinessProbe sees), no DB check
+            a=$(curl -s -o /dev/null -w "%{http_code}" -m 3 "http://fineract:8080$B/readiness")
+            # app+db: the overall health also runs the "db" check (a query on the tenant store) -> 503 if DB is down
+            d=$(curl -s -o /dev/null -w "%{http_code}" -m 5 "http://fineract:8080$B")
+            # web: same overall health, but through nginx of the web pod (the path a browser uses)
+            w=$(curl -s -o /dev/null -w "%{http_code}" -m 5 "http://fineract-web$B")
+            echo "$(date +%T) app=$a app+db=$d web=$w"
+            sleep 2
+          done

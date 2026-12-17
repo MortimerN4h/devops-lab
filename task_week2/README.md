@@ -1653,7 +1653,19 @@ kubectl -n fineract delete -f watcher.yaml
 
 | Bài | Gián đoạn (watcher) | Dữ liệu còn | Fineract restart | So với Odoo |
 |---|---|---|---|---|
-| 1. Xoá pod | | | | 34 s |
-| 2. Switchover Postgres | | | | ~7 s, không restart |
-| 3. Tắt node (300 s) | | | | 7 phút 7 giây |
-| 4. Tắt node (30 s) | | | | chưa làm |
+| 1. Xoá pod | **2 phút 30 giây** `000`/`502` (03:33:10 → 03:35:40) | Có | Pod mới (đúng ý đồ) | 34 s |
+| 2. Switchover Postgres | **~2 s**: 1 lần `web=503`, `app` luôn `200` (03:38:54) | Có | **Không** | ~7 s, không restart |
+| 3. Tắt node `rke2-worker` (300 s) | **8 phút 31 giây** (04:21:59 → 04:30:30) | Có (1 client, 1 loan, 3 tx) | Pod mới trên worker-2 | 7 phút 7 giây |
+| 4a. `helm upgrade` (RollingUpdate) | API: **0**; web: 1 lần `000` (~2 s, 04:38:19) | Có | Pod mới Ready sau 2 phút 21 giây, rồi pod cũ mới tắt | Recreate: có gián đoạn |
+| 4b. Tắt node (30 s) | chưa làm | | | chưa làm |
+
+Nhận xét:
+- **Bài 1 và 3 lâu hơn Odoo dù không có volume.** Thời gian khởi động JVM (~2 phút 20 giây, CPU kẹt ở limit 1 core:
+  `kubectl top pod` thấy 998m) lớn hơn nhiều so với thời gian tháo/gắn volume của Odoo. Bài 3 ≈ 40 s phát hiện node
+  `NotReady` + 300 s toleration + ~2.5 phút khởi động. Volume không phải "thủ phạm" chính, **thời gian chờ + thời gian
+  khởi động** mới là.
+- **Bài 2 nhẹ hơn Odoo**: pool Hikari kiểm tra kết nối trước khi dùng (`connectionTestQuery`), kết nối hỏng bị thay
+  ngay; chỉ 1 lần đo bắt được lỗi.
+- **Bài 4a**: API không gián đoạn giây nào (pod cũ phục vụ tới khi pod mới Ready). Pod web bị 1 lần `000`: khi pod cũ
+  bị tắt, có một khoảnh khắc Service vẫn còn gửi request tới nó (danh sách endpoint cập nhật tới các node chậm hơn
+  nginx tắt). Cách chữa thường dùng: `lifecycle.preStop` cho pod `sleep 5` trước khi tắt, để endpoint kịp gỡ.
