@@ -1436,3 +1436,224 @@ helm template fineract . -n fineract | kubectl apply --dry-run=server -n finerac
 #   created (server dry run)  → API server chấp nhận cả 5 object
 helm template fineract . -n fineract | grep -E '^kind:|component:'   # mỗi object (kind) mang đúng label api hoặc web
 ```
+
+### 14d. Cài Fineract, chờ Liquibase, dùng thử
+
+**1. Secret master password** (namespace `fineract` đã có từ 14b). Giống `odoo-admin` ở 13d: tạo ngẫu nhiên, không in ra.
+```bash
+kubectl -n fineract create secret generic fineract-master --from-literal=password="$(openssl rand -hex 16)"
+kubectl -n fineract get secret                     # fineract-db (2 key), fineract-master (1 key)
+```
+Secret này **không được xoá/đổi** khi còn dùng dữ liệu hiện tại (xem 14c, quyết định 3).
+
+**2. Cài:**
+```bash
+cd ~/devops-tma/task_week2/fineract
+helm install fineract ./chart -n fineract
+helm list -n fineract                              # fineract  deployed  fineract-0.1.0  1.16.1
+```
+
+**3. Theo dõi lần khởi động đầu** (mở 2 terminal):
+```bash
+watch -n 5 'kubectl -n fineract get pods -o wide; kubectl top pod -n fineract 2>/dev/null'   # terminal 1
+kubectl -n fineract logs deploy/fineract -f                                                  # terminal 2
+```
+Thứ tự sẽ thấy trong log:
+1. Kéo image (~300 MB, lần đầu 1-2 phút, pod ở `ContainerCreating`).
+2. Spring Boot khởi động, `HikariPool ... Start completed` = đã kết nối `fineract_tenants`.
+3. **Liquibase** chạy changelog cho tenant store, rồi cho tenant `default` (log chứa `liquibase`, `ChangeSet ... ran
+   successfully`, rất nhiều dòng). Đây là phần lâu nhất (vài phút, CPU lên gần 1 core).
+4. `Tomcat started on port 8080` + `Started ServerApplication` → `startupProbe` qua → pod `1/1 Running`.
+
+Pod `fineract-web` lên gần như ngay (nginx), nhưng gọi API qua nó sẽ lỗi 502 cho đến khi pod Fineract Ready.
+
+Trong lúc chờ, xem bảng được tạo dần (`\dt` = liệt kê bảng; đếm số dòng):
+```bash
+kubectl cnpg psql pg -n databases -- -d fineract_default -tAc "select count(*) from pg_tables where schemaname='public'"
+```
+Xong, xem số kết nối thật (phải ≤ 20 với role `fineract`, nhờ giới hạn pool ở 14c):
+```bash
+kubectl -n databases exec pg-1 -c postgres -- psql -tAc \
+  "select usename, datname, count(*) from pg_stat_activity where usename is not null group by 1,2 order by 1"
+```
+
+**Nếu pod không lên** (`CrashLoopBackOff` hoặc startupProbe fail): `kubectl -n fineract logs deploy/fineract --previous | tail -50`
+(log của lần chạy trước khi bị restart). Lỗi hay gặp: `password authentication failed` (Secret `fineract-db` sai), 
+`too many connections for role` (pool), `OOMKilled` trong `kubectl describe pod` (thiếu RAM → tăng limit).
+
+**4. Kiểm tra API từ trong cluster** (trước khi mở trình duyệt):
+```bash
+# health tổng (có hỏi DB): {"status":"UP",...}
+kubectl -n fineract exec deploy/fineract-web -- wget -qO- http://fineract:8080/fineract-provider/actuator/health
+# qua nginx (đường trình duyệt sẽ đi): cũng phải ra UP
+kubectl -n fineract exec deploy/fineract-web -- wget -qO- http://127.0.0.1/fineract-provider/actuator/health
+```
+Dùng `127.0.0.1`, **không** dùng `localhost`: trong pod `localhost` trỏ tới cả `::1` (IPv6) và `127.0.0.1`, `wget` thử
+`::1` trước, mà nginx (`listen 80;`) chỉ nghe IPv4 → `Connection refused`. Probe, Service, port-forward đều đi IPv4 nên
+không bị ảnh hưởng.
+- `kubectl exec deploy/fineract-web -- <lệnh>`: chạy lệnh trong pod web (image nginx alpine có sẵn `wget`), không cần
+  tạo pod tạm.
+- `wget -qO-`: tải URL, `-q` im lặng, `-O-` in nội dung ra màn hình.
+
+**5. Mở giao diện:**
+```bash
+kubectl -n fineract port-forward svc/fineract-web 18080:80
+```
+Trong IDE forward cổng **18080** (giống 18069 của Odoo), mở `http://localhost:18080`.
+- Đăng nhập: **`mifos` / `password`** (user mặc định Liquibase tạo sẵn). Tenant `default` đã được web-app điền sẵn.
+- **Đổi mật khẩu ngay**: menu tài khoản (góc phải trên) → *Settings*/*Profile* → *Change Password*. Fineract yêu cầu
+  mật khẩu mạnh (chữ hoa, thường, số, ký tự đặc biệt).
+
+Thử API thẳng bằng `curl` trên bastion (port-forward đang chạy ở terminal khác). API dùng **Basic Auth** và header tenant:
+```bash
+curl -s -u 'mifos:<mật khẩu mới>' -H 'Fineract-Platform-TenantId: default' \
+  http://localhost:18080/fineract-provider/api/v1/offices
+# [{"id":1,"name":"Head Office",...}]
+```
+- `-u user:pass`: Basic Auth (trình duyệt cũng làm vậy sau khi login).
+- `-H 'Fineract-Platform-TenantId: default'`: báo Fineract dùng tenant nào → database `fineract_default`.
+
+**6. Dùng thử một vòng nghiệp vụ** (đủ để có dữ liệu thật trong DB, ~15 phút):
+
+| Bước | Menu | Ghi chú |
+|---|---|---|
+| a. Tiền tệ | *Organization* → *Currency Configuration* | Thêm `USD` (hoặc `VND`) nếu danh sách trống; sản phẩm vay cần tiền tệ |
+| b. Khách hàng | *Clients* → *Create Client* | Office: *Head Office*, Legal form: *Person*, tên, tick *Active* |
+| c. Sản phẩm vay | *Products* → *Loan Products* → *Create* | Tên, short name, tiền tệ ở (a), principal 1000, 12 kỳ, mỗi kỳ 1 tháng, lãi 12 %/năm, *Accounting: None* |
+| d. Khoản vay | Mở client (b) → *New Loan* | Chọn sản phẩm (c), *Submit* |
+| e. Duyệt, giải ngân | Trong khoản vay: *Approve* → *Disburse* | Trạng thái thành *Active*, có lịch trả nợ 12 kỳ |
+| f. Trả nợ | *Make Repayment* | Nhập số tiền kỳ 1, xem *Transactions* |
+
+(Tên menu có thể hơi khác giữa các bản web-app; tìm theo từ khoá.)
+
+**7. Dữ liệu nằm ở đâu** (dữ liệu thật trong Postgres, pod Fineract không giữ gì):
+```bash
+kubectl cnpg psql pg -n databases -- -d fineract_default -c \
+  'select id, display_name, status_enum from m_client'               # khách hàng vừa tạo
+kubectl cnpg psql pg -n databases -- -d fineract_default -c \
+  'select id, account_no, principal_amount, loan_status_id from m_loan'   # 300 = active
+kubectl cnpg psql pg -n databases -- -d fineract_tenants -c \
+  'select t.identifier, t.timezone_id, c.schema_server, c.schema_name, length(c.schema_password) as pw_len
+     from tenants t join tenant_server_connections c on c.id = t.oltp_id'
+# default | Asia/Ho_Chi_Minh | pg-rw.databases.svc.cluster.local | fineract_default | <độ dài>  ← mật khẩu đã mã hoá
+```
+Bảng `tenants` + `tenant_server_connections` chính là "danh bạ" ở đầu mục 14: tenant `default` trỏ tới database
+`fineract_default` trên `pg-rw`. Chỉ in **độ dài** cột mật khẩu (đã mã hoá bằng master password), không in nội dung.
+
+**Nếu web-app không tương thích** (đăng nhập báo lỗi lạ, trang trắng, nhiều request đỏ trong DevTools → tab
+*Network*): đổi **chỉ** web-app, API giữ nguyên:
+```bash
+helm upgrade fineract ./chart -n fineract --reuse-values --set web.image.tag=1.14
+```
+**Không** hạ Fineract xuống 1.14.0 trên database đã được 1.16.1 tạo bảng: Liquibase không có bước "hạ cấp". Muốn hạ
+thì phải gỡ, xoá sạch 2 database (đặt `ensure: absent` rồi `present` lại ở 14b) và cài lại từ đầu.
+
+**Gỡ** (không có PVC nên không còn gì trong namespace; dữ liệu vẫn nằm trong 2 database):
+```bash
+helm uninstall fineract -n fineract
+```
+
+### 14e. Thử HA: Fineract sống sót qua sự cố thế nào
+
+Cùng 3 bài như Odoo (13e) để **so sánh**: app không có volume thì khác gì? Mỗi bài ghi: thời gian gián đoạn, dữ liệu
+còn không (client + khoản vay ở 14d), pod có bị restart không.
+
+**0. Chuẩn bị: pod theo dõi** [`fineract/watcher.yaml`](fineract/watcher.yaml) (giống watcher của Odoo, đặt trên master):
+```bash
+cd ~/devops-tma/task_week2/fineract
+kubectl apply -f watcher.yaml
+kubectl -n fineract logs -f watcher                 # để chạy ở 1 terminal riêng suốt 14e
+```
+
+| Cột | Gọi | Ý nghĩa |
+|---|---|---|
+| `app` | `/actuator/health/readiness` | Trạng thái chính Fineract (đúng thứ readinessProbe hỏi), **không** hỏi DB |
+| `app+db` | `/actuator/health` (tổng) | Thêm kiểm tra `db` (Spring Boot tự chạy 1 query) → `503` khi không nói chuyện được với Postgres |
+| `web` | như `app+db` nhưng **qua nginx** của pod web | Đường trình duyệt đi; `502` = nginx sống nhưng không tới được Fineract |
+
+`000` = không ai trả lời (không pod nào Ready sau Service). Dòng bình thường: `app=200 app+db=200 web=200`.
+
+Kiểm tra dữ liệu sau mỗi bài (không cần mật khẩu UI):
+```bash
+kubectl cnpg psql pg -n databases -- -d fineract_default -tAc \
+  "select (select count(*) from m_client) clients, (select count(*) from m_loan) loans, (select count(*) from m_loan_transaction) tx"
+# lúc viết: 1|1|3
+```
+
+**Bài 1. Xoá pod Fineract**
+```bash
+kubectl -n fineract delete pod -l app.kubernetes.io/component=api
+kubectl -n fineract get pods -o wide -w
+kubectl -n fineract logs deploy/fineract | grep -iE 'liquibase|Started ServerApplication'
+```
+- `-l app.kubernetes.io/component=api`: chọn đúng pod API nhờ label thêm ở 14c (không xoá nhầm pod web).
+
+Mong đợi: watcher `000` (app), `502` (web) cho tới khi pod mới Ready. **Lâu hơn Odoo (34 s)** dù không có volume: JVM +
+Spring Boot khởi động chậm, và Liquibase vẫn **kiểm tra** từng changeset (thấy đã chạy hết thì bỏ qua) → khoảng 1-2 phút.
+Không volume nên pod mới không phải chờ gắn ổ đĩa.
+
+**Bài 2. Đổi primary Postgres trong lúc Fineract đang chạy**
+```bash
+kubectl get cluster pg -n databases                  # cột PRIMARY
+kubectl get pods -n databases -o wide                # chọn một instance KHÁC primary
+kubectl cnpg promote pg pg-1 -n databases            # thay pg-1 bằng instance đã chọn
+kubectl -n fineract get pods                         # RESTARTS không tăng
+```
+Mong đợi: `app=200` **suốt** (readiness không hỏi DB), `app+db` vài lần `503` rồi `200` (pool Hikari vứt kết nối tới
+primary cũ, mở kết nối mới tới `pg-rw`), **Fineract không bị restart**. Giống kết quả Odoo bài 2.
+
+**Bài 3. Tắt node đang chạy Fineract**
+```bash
+kubectl -n fineract get pods -o wide                 # pod api và web đang ở node nào (lúc viết: cả 2 ở rke2-worker-2)
+NODE=$(kubectl -n fineract get pod -l app.kubernetes.io/component=api -o jsonpath='{.items[0].spec.nodeName}'); echo $NODE
+kubectl get pods -n databases -o wide | grep $NODE   # có instance Postgres (primary?) trên node này không
+ID=$(aws ec2 describe-instances --filters "Name=tag:Name,Values=devops-$NODE" "Name=instance-state-name,Values=running" \
+  --query "Reservations[0].Instances[0].InstanceId" --output text)
+aws ec2 stop-instances --force --instance-ids $ID; date
+watch -n 5 'kubectl get nodes; kubectl -n fineract get pods -o wide; kubectl get cluster -n databases'
+```
+Diễn biến mong đợi: như Odoo, nhưng **không có bước tháo/gắn volume**:
+
+| Khoảng | Chuyện gì xảy ra |
+|---|---|
+| 0 s | Watcher `000`/`502` (nếu pod web cũng ở node này thì `web=000`) |
+| ~40-60 s | Node `NotReady`; pod vẫn ghi `Running` |
+| +300 s | Hết `tolerationSeconds` → pod bị đuổi, ReplicaSet tạo pod mới **ngay** trên worker còn lại |
+| +1-2 phút | JVM khởi động → `200` |
+
+So với Odoo (7 phút 7 giây): phần chờ 300 s giống nhau, chỉ bớt được thời gian tháo/gắn volume. Kết luận: với 1 pod,
+**thời gian chờ phát hiện node chết** mới là phần lớn nhất, không phải volume.
+```bash
+aws ec2 start-instances --instance-ids $ID
+kubectl get cluster pg -n databases                  # về 3/3 (10h nếu kẹt)
+```
+Pod cũ trên node vừa bật lại: Kubernetes dọn (`Terminating` → biến mất); pod mới vẫn ở node kia (Kubernetes **không**
+tự dời pod về chỗ cũ).
+
+**Bài 4. Rút ngắn thời gian chờ** (Fineract không có volume nên đây là lựa chọn ít rủi ro hơn Odoo):
+```bash
+helm upgrade fineract ./chart -n fineract --set nodeDownTolerationSeconds=30
+kubectl -n fineract get pods -w        # RollingUpdate: pod mới Ready rồi pod cũ mới tắt → watcher KHÔNG gián đoạn
+```
+Đây cũng là dịp thấy **RollingUpdate** (14c) khác `Recreate` của Odoo: upgrade này đổi pod template (tolerations) nhưng
+watcher vẫn `200` suốt. Rồi lặp lại bài 3 → gián đoạn còn khoảng **2-3 phút**. Đánh đổi: node chập chờn mạng 30 s cũng
+làm pod bị chuyển đi; với Fineract cái giá chỉ là khởi động lại JVM (không đụng dữ liệu).
+
+**Vì sao không chạy 2 pod Fineract để gián đoạn = 0?** Về lưu trữ thì được (không volume). Nhưng mỗi pod Fineract mặc
+định vừa phục vụ API **vừa chạy job nền** (đóng sổ cuối ngày COB, tính lãi...: `FINERACT_MODE_BATCH_MANAGER_ENABLED`,
+`..._BATCH_WORKER_ENABLED` = true). Hai pod như vậy = job có thể chạy **hai lần**. Cách đúng: tách 1 pod "batch manager"
++ N pod chỉ phục vụ API (đọc/ghi) — kiến trúc của bản production, để sau.
+
+**Dọn**
+```bash
+kubectl -n fineract delete -f watcher.yaml
+```
+
+**Ghi kết quả** (điền khi chạy):
+
+| Bài | Gián đoạn (watcher) | Dữ liệu còn | Fineract restart | So với Odoo |
+|---|---|---|---|---|
+| 1. Xoá pod | | | | 34 s |
+| 2. Switchover Postgres | | | | ~7 s, không restart |
+| 3. Tắt node (300 s) | | | | 7 phút 7 giây |
+| 4. Tắt node (30 s) | | | | chưa làm |
