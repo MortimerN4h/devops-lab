@@ -20,8 +20,8 @@ cluster:
     podAntiAffinityType: required        # NEVER 2 instances on one node (default "preferred" would allow it)
   resources:
     requests:
-      cpu: 100m
-      memory: 512Mi
+      cpu: 50m                 # was 100m; measured ~5m idle (kubectl top). Frees room on the master for MariaDB (hospital-platform 1b)
+      memory: 512Mi            # unchanged: measured ~75-110Mi, memory is not cut (too low = OOM/eviction)
     limits:
       memory: 1Gi
   postgresql:
