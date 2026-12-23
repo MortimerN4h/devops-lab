@@ -75,7 +75,7 @@ resource "aws_security_group" "rke2" {
 # The first worker keeps its old key "worker": renaming it would make Terraform destroy and recreate that machine.
 locals {
   nodes = {
-    master     = { instance_type = var.master_instance_type, disk_gb = 30 }
+    master     = { instance_type = var.master_instance_type, disk_gb = var.master_disk_gb }
     worker     = { instance_type = var.worker_instance_type, disk_gb = var.worker_disk_gb }
     "worker-2" = { instance_type = var.worker_instance_type, disk_gb = var.worker_disk_gb }
   }

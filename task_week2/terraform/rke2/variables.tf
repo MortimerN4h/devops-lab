@@ -19,6 +19,14 @@ variable "worker_instance_type" {
   default     = "m7i-flex.large"
 }
 
+variable "master_disk_gb" {
+  # Was 30 (hard-coded). 50 since phase 2 monitoring: Prometheus PVC (5Gi, longhorn-db) lives on the master
+  # so it survives worker-down tests. Root volume can grow in place (no rebuild); it can never shrink.
+  description = "Root disk of the master (OS + images + Longhorn volume data)"
+  type        = number
+  default     = 50
+}
+
 variable "worker_disk_gb" {
   description = "Root disk of each worker (OS + images + Longhorn volume data)"
   type        = number
