@@ -16,3 +16,20 @@ defaultSettings:
   # attached to the dead node, and the replacement pod waits forever. With this, Longhorn force-deletes such pods
   # (Deployment or StatefulSet) so the volume can move to a healthy node. Default: do-nothing.
   nodeDownPodDeletionPolicy: delete-both-statefulset-and-deployment-pod
+
+# Chart 1.13 always renders NetworkPolicies for Longhorn's internal pods (restrictInternalTraffic, independent of
+# "enabled"). The one on longhorn-manager only lets Longhorn components reach TCP/9500, which is ALSO the
+# /metrics port -> Prometheus scrapes timed out ("context deadline exceeded", packets dropped).
+# Added in hospital-platform step 2d: allow ONLY the Prometheus pods of namespace monitoring on 9500
+# (namespace AND pod selector in one entry = both must match; 9500 also serves the Longhorn REST API).
+networkPolicies:
+  enabled: false                 # default: no policies for UI/ingress access
+  restrictInternalTraffic: true  # default: policies between Longhorn components (the ones that blocked Prometheus)
+  type: "k3s"                    # default; only used when enabled=true
+  metricsScrapeSources:          # default []
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: prometheus
